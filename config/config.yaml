@@ -1,0 +1,11 @@
+model:
+  # Supported evaluation providers: "deepseek" (default) or "qwen"
+  name: "deepseek-flash"
+  provider: "deepseek"
+  max_tokens: 8192
+
+agent:
+  max_iterations: 15
+  timeout_seconds: 60
+  max_recovery_attempts: 3
+  test_command: "make test"

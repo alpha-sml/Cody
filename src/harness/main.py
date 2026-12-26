@@ -1,0 +1,182 @@
+import argparse
+import json
+import os
+import select
+import sys
+from .config import load_config
+from .state import State, TaskSpec
+from .model.client import get_client, _infer_provider_from_model
+from .tools.registry import ToolRegistry
+from .tools.file_tools import FileReadTool, FileWriteTool, FileSearchTool, RepoTreeTool, ApplyPatchTool
+from .tools.shell import ShellTool
+from .tools.git import GitStatusTool, GitDiffTool, GitLogTool
+from .tools.code_tools import RunTestTool, InspectProjectTool, FindSymbolTool, FindReferencesTool
+from .verification.verifier import Verifier
+from .verification.test_runner import TestRunner
+from .recovery.recovery import RecoveryManager
+from .context.context_manager import ContextManager
+from .planner import Planner
+from .orchestrator import Orchestrator
+
+_STDIN_TIMEOUT = 300  # seconds to wait for evaluator input
+
+
+def _read_task_from_stdin(timeout: int = _STDIN_TIMEOUT) -> str:
+    """Read task from stdin with timeout. Non-blocking on TTY."""
+    if sys.stdin.isatty():
+        print("Cody is ready. Enter task description (end with Ctrl-D or empty line):")
+    else:
+        # Piped input — read immediately
+        pass
+
+    lines = []
+    try:
+        # For piped input, just read all
+        if not sys.stdin.isatty():
+            task = sys.stdin.read().strip()
+            return task
+
+        # Interactive — read lines until empty line or EOF
+        while True:
+            ready, _, _ = select.select([sys.stdin], [], [], timeout)
+            if not ready:
+                break
+            line = sys.stdin.readline()
+            if not line:  # EOF
+                break
+            if line.strip() == "":
+                break
+            lines.append(line)
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+    return "".join(lines).strip()
+
+
+def _resolve_task(args) -> TaskSpec:
+    """Resolve task from CLI args, env var, or stdin. Returns TaskSpec."""
+    task_text = ""
+    source = "cli"
+
+    if args.task:
+        task_text = args.task
+        source = "cli"
+    elif os.environ.get("CODY_TASK", "").strip():
+        task_text = os.environ["CODY_TASK"].strip()
+        source = "env"
+    else:
+        task_text = _read_task_from_stdin()
+        source = "stdin"
+
+    if not task_text:
+        print("Error: No task provided. Supply via --task, CODY_TASK env var, or stdin.")
+        sys.exit(1)
+
+    return TaskSpec.from_text(task_text, source=source)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Cody AI Coding Harness")
+    parser.add_argument("--repo", type=str, default=".", help="Path to target repository")
+    parser.add_argument("--task", type=str, default="", help="Coding task description")
+    parser.add_argument("--provider", type=str, default="", help="Override model provider (e.g. deepseek, qwen)")
+    parser.add_argument("--model", type=str, default="", help="Override model ID")
+    args = parser.parse_args()
+
+    task_spec = _resolve_task(args)
+
+    config = load_config()
+
+    locked_model = os.environ.get("CODY_LOCKED_MODEL", "").strip()
+
+    # Precedence: CLI option > Environment variable > Locked model > Model inference > Config file
+    if args.provider:
+        provider = args.provider.lower().strip()
+    elif os.environ.get("CODY_PROVIDER", "").strip():
+        provider = os.environ["CODY_PROVIDER"].lower().strip()
+    elif locked_model and _infer_provider_from_model(locked_model):
+        provider = _infer_provider_from_model(locked_model)
+    elif os.environ.get("CODY_MODEL", "").strip() and _infer_provider_from_model(os.environ["CODY_MODEL"].strip()):
+        provider = _infer_provider_from_model(os.environ["CODY_MODEL"].strip())
+    else:
+        provider = config.model.provider.lower().strip()
+
+    if locked_model:
+        if args.model and args.model.strip() != locked_model:
+            print(f"Error: Attempted arbitrary model override '{args.model}' rejected: evaluation model is locked to '{locked_model}'.")
+            sys.exit(1)
+        model_name = locked_model
+    elif args.model:
+        model_name = args.model.strip()
+    elif os.environ.get("CODY_MODEL", "").strip():
+        model_name = os.environ["CODY_MODEL"].strip()
+    elif provider == config.model.provider.lower().strip():
+        model_name = config.model.name.strip()
+    else:
+        from .model.client import DEFAULT_PROVIDER_MODELS
+        model_name = DEFAULT_PROVIDER_MODELS.get(provider, "")
+
+    # Synchronize resolved CLI overrides to environment so all components see consistent settings
+    if args.provider:
+        os.environ["CODY_PROVIDER"] = provider
+    if args.model:
+        os.environ["CODY_MODEL"] = model_name
+
+    try:
+        model_client = get_client(model_name, provider)
+    except ValueError as e:
+        print(f"Error: {e}")
+        sys.exit(1)
+
+    registry = ToolRegistry()
+    registry.register(FileReadTool(args.repo))
+    registry.register(FileWriteTool(args.repo))
+    registry.register(ApplyPatchTool(args.repo))
+    registry.register(FileSearchTool(args.repo))
+    registry.register(RepoTreeTool(args.repo))
+    registry.register(ShellTool(args.repo, timeout=config.agent.timeout_seconds))
+    registry.register(GitStatusTool(args.repo))
+    registry.register(GitDiffTool(args.repo))
+    registry.register(GitLogTool(args.repo))
+    registry.register(RunTestTool(args.repo, default_command=config.agent.test_command))
+    registry.register(InspectProjectTool(args.repo))
+    registry.register(FindSymbolTool(args.repo))
+    registry.register(FindReferencesTool(args.repo))
+
+    test_runner = TestRunner(args.repo, test_command=config.agent.test_command)
+    verifier = Verifier(test_runner, args.repo)
+    recovery_manager = RecoveryManager(model_client)
+    context_manager = ContextManager()
+    planner = Planner(model_client)
+
+    orchestrator = Orchestrator(
+        model_client=model_client,
+        tool_registry=registry,
+        verifier=verifier,
+        recovery_manager=recovery_manager,
+        context_manager=context_manager,
+        planner=planner,
+        max_iterations=int(os.environ.get("CODY_MAX_ITERATIONS", config.agent.max_iterations)),
+        max_recovery_attempts=config.agent.max_recovery_attempts
+    )
+
+    state = State(
+        task=task_spec.description,
+        task_spec=task_spec,
+        repo_path=args.repo,
+        evaluation_report={
+            "model_provider": provider,
+            "model_name": getattr(model_client, "model_name", None) or model_name,
+        },
+    )
+
+    print(f"Starting harness for task: {task_spec.summary}")
+    final_state = orchestrator.run(state)
+    print(f"Finished with status: {final_state.status}")
+    print(f"Final Result: {final_state.final_result}")
+    print(f"Evaluation: {json.dumps(final_state.evaluation_report, sort_keys=True)}")
+    if final_state.status == "failed":
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()

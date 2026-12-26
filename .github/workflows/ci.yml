@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Setup
+        run: make setup
+
+      - name: Run test suite
+        run: make test
+
+      - name: Evaluator flow smoke tests (mock mode)
+        run: |
+          export AI_API_KEY="ci-test-key"
+          export MOCK_MODEL=true
+          # 1. stdin flow
+          echo "Verify system status" | make run
+          # 2. --task flag flow
+          make run ARGS="--task 'Verify system status'"
+          # 3. CODY_TASK env var flow
+          CODY_TASK="Verify system status" make run
+
+      - name: Opt-in real provider test
+        if: env.DEEPSEEK_API_KEY != '' || env.QWEN_API_KEY != '' || env.AI_API_KEY != ''
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          QWEN_API_KEY: ${{ secrets.QWEN_API_KEY }}
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          REAL_API_TEST: "1"
+        run: |
+          make test TEST_ARGS="-k real_provider"
