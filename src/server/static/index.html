@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cody v2 — BYOK Coding Harness</title>
+  <style>
+    :root { --bg: #0d1117; --card: #161b22; --border: #30363d; --fg: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --ok: #3fb950; --err: #f85149; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); padding: 20px; }
+    h1 { margin: 0 0 16px; font-size: 20px; }
+    .grid { display: grid; grid-template-columns: 360px 1fr; gap: 16px; max-width: 1200px; margin: auto; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+    input, select, textarea { width: 100%; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 8px; font-size: 13px; }
+    button { margin-top: 12px; padding: 9px 14px; background: var(--accent); color: #0d1117; border: 0; border-radius: 6px; font-weight: 600; cursor: pointer; }
+    .stats { display: flex; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+    .stat { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; font-size: 12px; }
+    .event { border-bottom: 1px solid var(--border); padding: 8px 0; font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; }
+    .badge { display: inline-block; padding: 2px 6px; border-radius: 4px; background: #21262d; color: var(--accent); margin-right: 6px; }
+    .ok { color: var(--ok); } .err { color: var(--err); }
+  </style>
+</head>
+<body>
+  <div class="grid">
+    <div class="card">
+      <h1>Cody v2</h1>
+      <label>Provider (BYOK)</label>
+      <select id="provider">
+        <option value="deepseek">deepseek</option>
+        <option value="openai">openai</option>
+        <option value="openrouter">openrouter</option>
+        <option value="qwen">qwen</option>
+        <option value="ollama">ollama (local)</option>
+      </select>
+      <label>API Key (session-only, never stored on disk)</label>
+      <input id="apiKey" type="password" placeholder="sk-..." />
+      <label>Model ID</label>
+      <input id="model" placeholder="deepseek-flash" />
+      <label>Local Small Model (optional Ollama)</label>
+      <input id="localModel" placeholder="qwen2.5-coder:3b" />
+      <label>Target Repository Path</label>
+      <input id="repoPath" value="." />
+      <label>Approval Policy</label>
+      <select id="approvalMode">
+        <option value="auto">auto</option>
+        <option value="deny_shell">deny_shell</option>
+      </select>
+      <label>Task</label>
+      <textarea id="task" rows="4" placeholder="Describe the bug fix or feature..."></textarea>
+      <button id="runBtn">Run Cody v2</button>
+    </div>
+
+    <div class="card">
+      <div class="stats">
+        <div class="stat">Status: <strong id="status">idle</strong></div>
+        <div class="stat">Tokens: <strong id="tokens">0</strong></div>
+        <div class="stat">Cached: <strong id="cached">0</strong></div>
+        <div class="stat">Latency: <strong id="latency">0 ms</strong></div>
+      </div>
+      <div id="events"></div>
+      <div id="checkpoints"></div>
+    </div>
+  </div>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    $("runBtn").onclick = async () => {
+      $("events").innerHTML = "";
+      $("checkpoints").innerHTML = "";
+      $("status").textContent = "starting";
+      const res = await fetch("/api/runs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: $("provider").value,
+          api_key: $("apiKey").value,
+          model: $("model").value,
+          local_model: $("localModel").value,
+          repo_path: $("repoPath").value,
+          approval_mode: $("approvalMode").value,
+          task: $("task").value,
+        }),
+      });
+      const { run_id, error } = await res.json();
+      if (error) { $("status").textContent = error; return; }
+      const es = new EventSource(`/api/runs/${run_id}/events`);
+      es.onmessage = (e) => {
+        const ev = JSON.parse(e.data);
+        const div = document.createElement("div");
+        div.className = "event";
+        div.innerHTML = `<span class="badge">${ev.event_type}</span>[${ev.phase} #${ev.iteration}] ${JSON.stringify(ev.payload)}`;
+        $("events").appendChild(div);
+      };
+      es.onerror = async () => {
+        es.close();
+        const snap = await (await fetch(`/api/runs/${run_id}`)).json();
+        $("status").textContent = snap.status;
+        $("status").className = snap.status === "success" ? "ok" : "err";
+        const r = snap.evaluation_report || {};
+        $("tokens").textContent = r.total_tokens || 0;
+        $("cached").textContent = r.cached_tokens || 0;
+        $("latency").textContent = `${r.wall_clock_ms || 0} ms`;
+        (snap.checkpoints || []).forEach((cp) => {
+          const b = document.createElement("button");
+          b.textContent = `Rollback ${cp.checkpoint_id} (${cp.label})`;
+          b.onclick = async () => {
+            await fetch(`/api/runs/${run_id}/rollback`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ checkpoint_id: cp.checkpoint_id }),
+            });
+            b.textContent = `Restored ${cp.checkpoint_id}`;
+          };
+          $("checkpoints").appendChild(b);
+        });
+      };
+    };
+  </script>
+</body>
+</html>

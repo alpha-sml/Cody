@@ -1,4 +1,4 @@
-.PHONY: setup run test benchmark clean
+.PHONY: setup run test benchmark ui clean
 
 setup:
 	python3 -m venv venv
@@ -12,6 +12,9 @@ test:
 
 benchmark:
 	PYTHONPATH=. ./venv/bin/python -m benchmarks.runner --mock --tasks bug_calc_add --output-dir /tmp/cody-v2-bench
+
+ui:
+	PYTHONPATH=. ./venv/bin/python -m src.server.app --host 127.0.0.1 --port 8765
 
 clean:
 	rm -rf venv/
