@@ -5,10 +5,19 @@ from .verification.verifier import Verifier
 from .recovery.recovery import RecoveryManager
 from .context.context_manager import ContextManager
 from .planner import Planner
+from .events import EventBus
+from .model.router import ModelRouter
+from concurrent.futures import ThreadPoolExecutor
 from typing import Tuple, Set, Dict, Any, Optional, List
 import json
 import os
 import re
+import time
+
+READ_ONLY_TOOLS = frozenset({
+    "file_read", "file_search", "find_symbol", "find_references",
+    "git_status", "git_diff", "git_log", "repo_tree", "inspect_project",
+})
 
 class Orchestrator:
     def __init__(
@@ -20,7 +29,10 @@ class Orchestrator:
         context_manager: ContextManager,
         planner: Planner,
         max_iterations: int = 15,
-        max_recovery_attempts: int = 3
+        max_recovery_attempts: int = 3,
+        model_router: Optional[ModelRouter] = None,
+        event_bus: Optional[EventBus] = None,
+        repo_instructions: str = "",
     ):
         self.model_client = model_client
         self.tool_registry = tool_registry
@@ -30,10 +42,28 @@ class Orchestrator:
         self.planner = planner
         self.max_iterations = max_iterations
         self.max_recovery_attempts = max_recovery_attempts
+        self.model_router = model_router
+        self.event_bus = event_bus
+        self.repo_instructions = repo_instructions
+        self._run_start_time: float = 0.0
 
     def _record_error(self, state: State, error: str):
         state.errors.append(error)
         self.context_manager.add_error(error)
+
+    def _emit(self, event_type: str, state: State, payload: Optional[Dict[str, Any]] = None) -> None:
+        if self.event_bus is not None:
+            self.event_bus.emit(
+                event_type=event_type,
+                iteration=state.iteration,
+                phase=state.phase,
+                payload=payload or {},
+            )
+
+    def _record_model_usage(self, role: str, client: Any) -> None:
+        usage = getattr(client, "last_usage", None)
+        if self.model_router is not None and usage is not None:
+            self.model_router.record_usage(role, usage)
 
     def _start_evaluation_report(self, state: State):
         report = state.evaluation_report
@@ -55,6 +85,10 @@ class Orchestrator:
             "completion_status": None,
             "final_status": "running",
             "errors": [],
+            "tokens_by_role": {},
+            "total_tokens": 0,
+            "cached_tokens": 0,
+            "wall_clock_ms": 0.0,
         })
 
     def _count_model_call(self, state: State, phase: str):
@@ -69,6 +103,18 @@ class Orchestrator:
         report["verification_attempts"] = len(state.verification_results)
         report["changed_files"] = list(state.changed_files)
         report["errors"] = list(state.errors[-5:])
+        if self._run_start_time > 0:
+            report["wall_clock_ms"] = round((time.perf_counter() - self._run_start_time) * 1000.0, 2)
+        if self.model_router is not None:
+            summary = self.model_router.usage_summary()
+            report["tokens_by_role"] = summary["tokens_by_role"]
+            report["total_tokens"] = summary["total_tokens"]
+            report["cached_tokens"] = summary["cached_tokens"]
+        else:
+            usage = getattr(self.model_client, "last_usage", None)
+            if usage is not None:
+                report["total_tokens"] = int(usage.total_tokens)
+                report["cached_tokens"] = int(usage.cached_tokens)
         if state.verification_results:
             latest = state.verification_results[-1]
             report["completion_status"] = latest.get("completion_status")
@@ -133,7 +179,7 @@ class Orchestrator:
         for entry in state.tool_history:
             tool_name = entry.get("tool")
             arguments = entry.get("args", {})
-            if tool_name in {"file_write", "apply_patch"} and isinstance(arguments, dict):
+            if tool_name in {"file_write", "file_edit", "apply_patch"} and isinstance(arguments, dict):
                 path = arguments.get("path")
                 if isinstance(path, str):
                     expected.add(path)
@@ -250,10 +296,49 @@ class Orchestrator:
             error_msg = str(action.get("message", "Model returned an error action"))
             self._record_error(state, error_msg)
             state.phase = "PLAN"
+        elif action.get("action") == "tool_calls":
+            calls = action.get("calls", [])
+            if not isinstance(calls, list) or not calls:
+                self._record_error(state, "Invalid model action: tool_calls requires a non-empty list.")
+                state.phase = "PLAN"
+                return
+            all_read_only = all(
+                isinstance(c, dict) and c.get("tool") in READ_ONLY_TOOLS for c in calls
+            )
+            if all_read_only and len(calls) > 1:
+                def _run_one(call: Dict[str, Any]) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
+                    t_name = call.get("tool", "")
+                    t_args = call.get("arguments", {})
+                    t_obj = self.tool_registry.get_tool(t_name)
+                    if not t_obj:
+                        return t_name, t_args, {"status": "error", "error": f"Tool {t_name} not found."}
+                    try:
+                        res = t_obj.execute(**t_args)
+                        return t_name, t_args, res if isinstance(res, dict) else {"status": "error", "error": "Invalid tool result."}
+                    except Exception as exc:
+                        return t_name, t_args, {"status": "error", "error": f"Tool {t_name} execution failed: {exc}"}
+
+                with ThreadPoolExecutor(max_workers=min(len(calls), 4)) as pool:
+                    results = list(pool.map(_run_one, calls))
+
+                for t_name, t_args, res in results:
+                    state.evaluation_report["tool_calls"] += 1
+                    self._emit("tool_call", state, {"tool": t_name, "arguments": t_args, "parallel": True})
+                    state.tool_history.append({"tool": t_name, "args": t_args, "result": res})
+                    self._emit("tool_result", state, {"tool": t_name, "status": res.get("status")})
+                    if res.get("status") == "success":
+                        self.context_manager.add_tool_result({"tool": t_name, "args": t_args, "result": res})
+                    else:
+                        self._record_error(state, str(res.get("error", f"Tool {t_name} failed.")))
+                state.phase = "EXECUTE_ACTION"
+            else:
+                for call in calls:
+                    self._handle_action(call, state)
         elif action.get("action") == "tool_call":
             state.evaluation_report["tool_calls"] += 1
             tool_name = action.get("tool")
             kwargs = action.get("arguments", {})
+            self._emit("tool_call", state, {"tool": tool_name, "arguments": kwargs})
 
             if not isinstance(tool_name, str) or not tool_name:
                 self._record_error(state, "Invalid model action: tool_call requires a tool name.")
@@ -279,6 +364,7 @@ class Orchestrator:
                     return
 
                 state.tool_history.append({"tool": tool_name, "args": kwargs, "result": result})
+                self._emit("tool_result", state, {"tool": tool_name, "status": result.get("status")})
                 struct = getattr(self.planner, "structured_plan", None)
                 curr_step_id = struct.current_step.id if struct and struct.current_step else "none"
                 state.plan_step_history.append({
@@ -289,7 +375,7 @@ class Orchestrator:
                 })
                 if result.get("status") == "success":
                     self.context_manager.add_tool_result({"tool": tool_name, "args": kwargs, "result": result})
-                    if tool_name in ["file_write", "apply_patch"]:
+                    if tool_name in ["file_write", "file_edit", "apply_patch"]:
                         if struct and struct.current_step:
                             step_files = set(struct.current_step.files)
                             touched_path = kwargs.get("path")
@@ -313,7 +399,7 @@ class Orchestrator:
                                     struct.advance()
                                     state.current_step = struct.current_step.description if struct.current_step else None
                                     state.structured_plan = struct.to_dict()
-                    if tool_name in ["file_write", "shell", "apply_patch"]:
+                    if tool_name in ["file_write", "file_edit", "shell", "apply_patch"]:
                         state.phase = "VERIFY"
                     elif tool_name in ["file_search", "file_read", "git_status", "git_diff"]:
                         state.phase = "EXECUTE_ACTION"
@@ -335,9 +421,11 @@ class Orchestrator:
             state.phase = "PLAN"
 
     def run(self, state: State) -> State:
+        self._run_start_time = time.perf_counter()
         state.status = "running"
         state.phase = "INITIALIZE"
         self._start_evaluation_report(state)
+        self._emit("run_started", state, {"task": state.task, "repo_path": state.repo_path})
         if hasattr(self.context_manager, "set_task"):
             self.context_manager.set_task(state.task)
 
@@ -370,11 +458,13 @@ class Orchestrator:
                 try:
                     self._count_model_call(state, "planner")
                     state.plan = self.planner.update_plan(state)
+                    self._record_model_usage("planner", getattr(self.planner, "model_client", self.model_client))
                     struct = getattr(self.planner, "structured_plan", None)
                     if struct:
                         state.structured_plan = struct.to_dict()
                         if struct.current_step:
                             state.current_step = struct.current_step.description
+                    self._emit("plan_created", state, {"plan": list(state.plan)})
                 except ValueError as exc:
                     self._record_error(state, f"Planner update failed: {exc}")
                     state.phase = "RECOVER"
@@ -396,8 +486,10 @@ class Orchestrator:
                 pending_str = ", ".join(f"[{s.id}] {s.description}" for s in struct.pending_steps) if struct and struct.pending_steps else "(None)"
 
                 read_files = list(self.context_manager.file_contents.keys())
-                read_files_hint = f"Files already present in context: {read_files}. Do NOT re-read these files. Proceed directly to modify using 'file_write'.\n" if read_files else ""
-                sys_prompt = "You are an autonomous coding agent. Use available tools to complete the task. To modify code in files, prefer using 'file_write' with the complete updated content of the file. If files needed to resolve the task are already present in context, do not re-read them; proceed directly to modify the files. Once the fix is applied, run tests or verify, then call finish."
+                read_files_hint = f"Files already present in context: {read_files}. Do NOT re-read these files. Proceed directly to modify using 'file_edit' (or 'file_write' for new files).\n" if read_files else ""
+                sys_prompt = "You are an autonomous coding agent. Use available tools to complete the task. To modify existing files, prefer surgical 'file_edit' (search-and-replace); use 'file_write' only to create new files or replace entire files. If files needed to resolve the task are already present in context, do not re-read them; proceed directly to modify the files. Once the fix is applied, run tests or verify, then call finish."
+                if self.repo_instructions:
+                    sys_prompt = f"{sys_prompt}\n\n{self.repo_instructions}"
                 prompt = (
                     f"Task: {state.task}\n"
                     f"Context: {json.dumps(state.context)}\n"
@@ -410,11 +502,13 @@ class Orchestrator:
                 )
 
                 self._count_model_call(state, "execution")
-                action = self.model_client.generate(
+                coder_client = self.model_router.for_role("coder") if self.model_router is not None else self.model_client
+                action = coder_client.generate(
                     prompt,
                     system_prompt=sys_prompt,
                     tools=self.tool_registry.get_all_schemas()
                 )
+                self._record_model_usage("coder", coder_client)
                 self._handle_action(action, state)
                 state.iteration += 1
 
@@ -442,6 +536,7 @@ class Orchestrator:
                     "completion": completion_status,
                 }
                 self.context_manager.add_verification_result(verif_res)
+                self._emit("verification", state, {"completion_status": completion_status, "tests_passed": verif_res.get("tests_passed")})
                 if completion_status == "VERIFIED_SUCCESS":
                     state.status = "success"
                     if not state.final_result:
@@ -468,10 +563,12 @@ class Orchestrator:
                     last_verif,
                     tools=self.tool_registry.get_all_schemas()
                 )
+                self._record_model_usage("recovery", getattr(self.recovery_manager, "model_client", self.model_client))
                 state.plan.append(f"Recovery attempt {state.recovery_attempts + 1}")
                 state.recovery_attempts += 1
                 self._handle_action(recovery_action, state)
                 state.iteration += 1
 
         self._finish_evaluation_report(state)
+        self._emit("run_finished", state, {"status": state.status, "final_result": state.final_result})
         return state

@@ -5,9 +5,10 @@ import select
 import sys
 from .config import load_config
 from .state import State, TaskSpec
-from .model.client import get_client, _infer_provider_from_model
+from .model.client import get_client, get_router, _infer_provider_from_model
+from .model.providers.openai_compat import OpenAICompatClient
 from .tools.registry import ToolRegistry
-from .tools.file_tools import FileReadTool, FileWriteTool, FileSearchTool, RepoTreeTool, ApplyPatchTool
+from .tools.file_tools import FileReadTool, FileWriteTool, FileEditTool, FileSearchTool, RepoTreeTool, ApplyPatchTool
 from .tools.shell import ShellTool
 from .tools.git import GitStatusTool, GitDiffTool, GitLogTool
 from .tools.code_tools import RunTestTool, InspectProjectTool, FindSymbolTool, FindReferencesTool
@@ -15,6 +16,8 @@ from .verification.verifier import Verifier
 from .verification.test_runner import TestRunner
 from .recovery.recovery import RecoveryManager
 from .context.context_manager import ContextManager
+from .context.instructions import load_project_instructions
+from .events import EventBus, JsonlTrajectorySink
 from .planner import Planner
 from .orchestrator import Orchestrator
 
@@ -79,8 +82,11 @@ def main():
     parser = argparse.ArgumentParser(description="Cody AI Coding Harness")
     parser.add_argument("--repo", type=str, default=".", help="Path to target repository")
     parser.add_argument("--task", type=str, default="", help="Coding task description")
-    parser.add_argument("--provider", type=str, default="", help="Override model provider (e.g. deepseek, qwen)")
+    parser.add_argument("--provider", type=str, default="", help="Override model provider (e.g. deepseek, qwen, openai, openrouter, ollama)")
     parser.add_argument("--model", type=str, default="", help="Override model ID")
+    parser.add_argument("--base-url", type=str, default="", help="Override OpenAI-compatible API base URL")
+    parser.add_argument("--trace-dir", type=str, default="", help="Write JSONL trajectory events to this directory")
+    parser.add_argument("--local-model", type=str, default="", help="Attach a local Ollama model for fast_router/summarizer roles")
     args = parser.parse_args()
 
     task_spec = _resolve_task(args)
@@ -123,14 +129,35 @@ def main():
         os.environ["CODY_MODEL"] = model_name
 
     try:
-        model_client = get_client(model_name, provider)
+        if args.base_url:
+            model_client = get_client(model_name, provider, base_url=args.base_url)
+        else:
+            model_client = get_client(model_name, provider)
     except ValueError as e:
         print(f"Error: {e}")
         sys.exit(1)
 
+    model_router = get_router(config, model_client)
+    if args.local_model:
+        local_client = OpenAICompatClient(
+            api_key="",
+            model_name=args.local_model.strip(),
+            provider_name="ollama",
+        )
+        model_router.role_clients["fast_router"] = local_client
+        model_router.role_clients["summarizer"] = local_client
+
+    event_bus = None
+    if args.trace_dir:
+        event_bus = EventBus()
+        event_bus.subscribe(JsonlTrajectorySink(args.trace_dir))
+
+    repo_instructions = load_project_instructions(args.repo)
+
     registry = ToolRegistry()
     registry.register(FileReadTool(args.repo))
     registry.register(FileWriteTool(args.repo))
+    registry.register(FileEditTool(args.repo))
     registry.register(ApplyPatchTool(args.repo))
     registry.register(FileSearchTool(args.repo))
     registry.register(RepoTreeTool(args.repo))
@@ -157,7 +184,10 @@ def main():
         context_manager=context_manager,
         planner=planner,
         max_iterations=int(os.environ.get("CODY_MAX_ITERATIONS", config.agent.max_iterations)),
-        max_recovery_attempts=config.agent.max_recovery_attempts
+        max_recovery_attempts=config.agent.max_recovery_attempts,
+        model_router=model_router,
+        event_bus=event_bus,
+        repo_instructions=repo_instructions,
     )
 
     state = State(
