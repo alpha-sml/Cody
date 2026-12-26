@@ -439,7 +439,7 @@ def test_missing_required_api_key_configuration(monkeypatch):
 
 
 
-@pytest.mark.parametrize("bad_provider", ["anthropic", "gemini", "llama", "unknown_vendor"])
+@pytest.mark.parametrize("bad_provider", ["llama", "unknown_vendor", "invalid_provider"])
 def test_unsupported_providers_rejected(bad_provider):
     """Reject providers outside SUPPORTED_PROVIDERS."""
     with pytest.raises(ValueError, match="Unknown provider"):

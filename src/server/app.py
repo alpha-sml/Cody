@@ -14,7 +14,9 @@ from src.harness.context.context_manager import ContextManager
 from src.harness.context.instructions import load_project_instructions
 from src.harness.events import EventBus, HarnessEvent
 from src.harness.model.client import DEFAULT_PROVIDER_MODELS, SUPPORTED_PROVIDERS, get_client
+from src.harness.model.providers.anthropic import AnthropicClient
 from src.harness.model.providers.deepseek import DeepSeekClient
+from src.harness.model.providers.gemini import GeminiClient
 from src.harness.model.providers.mock import MockClient
 from src.harness.model.providers.openai_compat import DEFAULT_BASE_URLS, OpenAICompatClient
 from src.harness.model.providers.qwen import QwenClient
@@ -145,6 +147,10 @@ def _build_byok_client(provider: str, model: str, api_key: str, base_url: str, m
         return DeepSeekClient(api_key, m)
     if p == "qwen":
         return QwenClient(api_key, m)
+    if p == "anthropic":
+        return AnthropicClient(api_key, m, base_url=base_url or None)
+    if p == "gemini":
+        return GeminiClient(api_key, m, base_url=base_url or None)
     if p in {"openai", "openrouter", "ollama", "openai_compat"}:
         return OpenAICompatClient(
             api_key=api_key,

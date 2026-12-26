@@ -1,7 +1,7 @@
 import os
 from typing import Optional
 from .base import BaseModelClient
-from .providers import MockClient, DeepSeekClient, QwenClient, OpenAICompatClient
+from .providers import MockClient, DeepSeekClient, QwenClient, OpenAICompatClient, AnthropicClient, GeminiClient
 from .router import ModelRouter
 
 # Known valid models per provider. Used for placeholder detection only —
@@ -44,7 +44,7 @@ def validate_model_name(model_name: str) -> str:
     return model_name.strip()
 
 
-SUPPORTED_PROVIDERS = frozenset(["deepseek", "qwen", "openai", "openrouter", "ollama", "openai_compat"])
+SUPPORTED_PROVIDERS = frozenset(["deepseek", "qwen", "openai", "openrouter", "ollama", "openai_compat", "anthropic", "gemini"])
 
 DEFAULT_PROVIDER_MODELS = {
     "deepseek": "deepseek-flash",
@@ -52,12 +52,16 @@ DEFAULT_PROVIDER_MODELS = {
     "openai": "gpt-4o-mini",
     "openrouter": "openai/gpt-4o-mini",
     "ollama": "qwen2.5-coder:7b",
+    "anthropic": "claude-sonnet-4-20250514",
+    "gemini": "gemini-2.5-flash",
 }
 
 # Ordered prefix -> provider mapping used for model-name inference.
 _MODEL_PREFIX_MAP = [
     ("deepseek", "deepseek"),
     ("qwen", "qwen"),
+    ("claude", "anthropic"),
+    ("gemini", "gemini"),
 ]
 
 
@@ -160,6 +164,10 @@ def get_client(model_name: str = "", provider: str = "deepseek", base_url: Optio
         return DeepSeekClient(api_key, model_name)
     elif provider == "qwen":
         return QwenClient(api_key, model_name)
+    elif provider == "anthropic":
+        return AnthropicClient(api_key, model_name, base_url=base_url)
+    elif provider == "gemini":
+        return GeminiClient(api_key, model_name, base_url=base_url)
     elif provider in {"openai", "openrouter", "ollama", "openai_compat"}:
         resolved_base_url = base_url or os.environ.get(f"{provider.upper()}_BASE_URL") or os.environ.get("CODY_BASE_URL")
         return OpenAICompatClient(
