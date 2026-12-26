@@ -17,7 +17,7 @@ from .verification.test_runner import TestRunner
 from .recovery.recovery import RecoveryManager
 from .context.context_manager import ContextManager
 from .context.instructions import load_project_instructions
-from .events import EventBus, JsonlTrajectorySink
+from .events import EventBus, JsonlTrajectorySink, StdoutJsonlSink
 from .planner import Planner
 from .orchestrator import Orchestrator
 
@@ -86,6 +86,7 @@ def main():
     parser.add_argument("--model", type=str, default="", help="Override model ID")
     parser.add_argument("--base-url", type=str, default="", help="Override OpenAI-compatible API base URL")
     parser.add_argument("--trace-dir", type=str, default="", help="Write JSONL trajectory events to this directory")
+    parser.add_argument("--events-stdout", action="store_true", help="Stream HarnessEvents as JSONL lines to stdout")
     parser.add_argument("--local-model", type=str, default="", help="Attach a local Ollama model for fast_router/summarizer roles")
     args = parser.parse_args()
 
@@ -148,9 +149,12 @@ def main():
         model_router.role_clients["summarizer"] = local_client
 
     event_bus = None
-    if args.trace_dir:
+    if args.trace_dir or args.events_stdout:
         event_bus = EventBus()
-        event_bus.subscribe(JsonlTrajectorySink(args.trace_dir))
+        if args.trace_dir:
+            event_bus.subscribe(JsonlTrajectorySink(args.trace_dir))
+        if args.events_stdout:
+            event_bus.subscribe(StdoutJsonlSink())
 
     repo_instructions = load_project_instructions(args.repo)
 

@@ -8,6 +8,8 @@ from .planner import Planner
 from .events import EventBus
 from .model.router import ModelRouter
 from .decision.triage import ContextTriager
+from .approvals import ApprovalGate
+from .checkpoints import CheckpointManager
 from concurrent.futures import ThreadPoolExecutor
 from typing import Tuple, Set, Dict, Any, Optional, List
 import json
@@ -34,6 +36,8 @@ class Orchestrator:
         model_router: Optional[ModelRouter] = None,
         event_bus: Optional[EventBus] = None,
         repo_instructions: str = "",
+        approval_gate: Optional[ApprovalGate] = None,
+        checkpoint_manager: Optional[CheckpointManager] = None,
     ):
         self.model_client = model_client
         self.tool_registry = tool_registry
@@ -46,6 +50,8 @@ class Orchestrator:
         self.model_router = model_router
         self.event_bus = event_bus
         self.repo_instructions = repo_instructions
+        self.approval_gate = approval_gate
+        self.checkpoint_manager = checkpoint_manager
         self._run_start_time: float = 0.0
 
     def _record_error(self, state: State, error: str):
@@ -352,6 +358,21 @@ class Orchestrator:
 
             tool = self.tool_registry.get_tool(tool_name)
             if tool:
+                tool_category = getattr(tool, "category", "READ_ONLY")
+                if self.approval_gate is not None:
+                    allowed, reason = self.approval_gate.check(tool_name, tool_category, kwargs)
+                    if not allowed:
+                        self._record_error(state, reason)
+                        self._emit("approval_denied", state, {"tool": tool_name, "reason": reason})
+                        state.phase = "PLAN"
+                        return
+                if (
+                    self.checkpoint_manager is not None
+                    and (tool_category == "MUTATING" or tool_name in {"file_write", "file_edit", "apply_patch", "shell"})
+                ):
+                    cp_id = self.checkpoint_manager.create_checkpoint(label=f"before:{tool_name}")
+                    if cp_id:
+                        self._emit("checkpoint_created", state, {"checkpoint_id": cp_id, "tool": tool_name})
                 try:
                     result = tool.execute(**kwargs)
                 except Exception as exc:

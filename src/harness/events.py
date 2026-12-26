@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import json
 import os
+import sys
 from typing import Any, Callable, Dict, List
 import uuid
 
@@ -62,3 +63,11 @@ class JsonlTrajectorySink:
         path = os.path.join(self.trace_dir, f"{event.run_id}.jsonl")
         with open(path, "a", encoding="utf-8") as f:
             f.write(event.model_dump_json() + "\n")
+
+
+class StdoutJsonlSink:
+    """Streams HarnessEvents as flushed JSONL lines to stdout for subprocess UI clients (e.g. Rust TUI)."""
+
+    def __call__(self, event: HarnessEvent) -> None:
+        sys.stdout.write(event.model_dump_json() + "\n")
+        sys.stdout.flush()
