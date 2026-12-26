@@ -226,7 +226,7 @@ def run_benchmark(
                 model_client=client,
                 tool_registry=registry,
                 verifier=verifier,
-                recovery_manager=RecoveryManager(client),
+                recovery_manager=RecoveryManager(client, model_router=router),
                 context_manager=ContextManager(),
                 planner=Planner(client),
                 max_iterations=max_iterations,

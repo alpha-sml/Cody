@@ -7,6 +7,7 @@ from .context.context_manager import ContextManager
 from .planner import Planner
 from .events import EventBus
 from .model.router import ModelRouter
+from .decision.triage import ContextTriager
 from concurrent.futures import ThreadPoolExecutor
 from typing import Tuple, Set, Dict, Any, Optional, List
 import json
@@ -250,7 +251,7 @@ class Orchestrator:
             if self._is_mutating_task(state):
                 return "NO_MEANINGFUL_CHANGE"
 
-            mutating_tools = {"file_write", "apply_patch", "shell"}
+            mutating_tools = {"file_write", "file_edit", "apply_patch", "shell"}
             has_mutating_action = any(
                 entry.get("tool") in mutating_tools
                 for entry in state.tool_history
@@ -445,7 +446,27 @@ class Orchestrator:
                         res = None
 
                     if isinstance(res, dict) and res.get("status") == "success":
-                        self.context_manager.set_tree(res.get("tree", ""))
+                        tree_text = res.get("tree", "")
+                        self.context_manager.set_tree(tree_text)
+                        if self.model_router is not None and "fast_router" in self.model_router.role_clients:
+                            repo_abs = os.path.realpath(state.repo_path) if state.repo_path else ""
+                            candidates: List[str] = []
+                            for raw_line in tree_text.splitlines():
+                                p = raw_line.strip()
+                                if not p:
+                                    continue
+                                if repo_abs and p.startswith(repo_abs):
+                                    p = os.path.relpath(p, repo_abs)
+                                if p in {".", "./"} or p.startswith(".git"):
+                                    continue
+                                full_p = os.path.join(state.repo_path or ".", p)
+                                if os.path.isfile(full_p):
+                                    candidates.append(p)
+                            if candidates:
+                                ranked = ContextTriager(self.model_router).rank_files(state.task, candidates, top_k=5)
+                                for rp in ranked:
+                                    self.context_manager.add_relevant_file(rp, priority=70)
+                                self._emit("triage_completed", state, {"ranked_files": ranked})
                     elif isinstance(res, dict):
                         self._record_error(state, str(res.get("error", "Repository tree discovery failed.")))
                     elif res is not None:

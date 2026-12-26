@@ -4,6 +4,8 @@ from ..model.base import BaseModelClient
 from ..model.boundary import validate_action
 from ..state import State
 from .classifier import classify_failure
+from ..decision.classifier_llm import classify_failure_hybrid
+from ..decision.log_compactor import LogCompactor
 
 # Targeted recovery guidance per failure category
 _RECOVERY_GUIDANCE = {
@@ -23,8 +25,9 @@ _RECOVERY_GUIDANCE = {
 
 
 class RecoveryManager:
-    def __init__(self, model_client: BaseModelClient):
+    def __init__(self, model_client: BaseModelClient, model_router: Optional[Any] = None):
         self.model_client = model_client
+        self.model_router = model_router
         self._failed_actions: List[Tuple[str, str]] = []  # (category, action_summary)
 
     def _record_failed_action(self, category: str, action_summary: str):
@@ -38,7 +41,12 @@ class RecoveryManager:
         return (category, action_summary) in self._failed_actions
 
     def recover(self, state: State, failure_details: Dict[str, Any], tools: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
-        classified = classify_failure(failure_details)
+        classified = classify_failure_hybrid(failure_details, router=self.model_router)
+        compactor = LogCompactor(router=self.model_router)
+        if classified.get("stdout"):
+            classified["stdout"] = compactor.compact(str(classified["stdout"]), context_hint="stdout")
+        if classified.get("stderr"):
+            classified["stderr"] = compactor.compact(str(classified["stderr"]), context_hint="stderr")
         category = classified["category"]
 
         # Record this failure for loop prevention

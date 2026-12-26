@@ -172,7 +172,7 @@ def main():
 
     test_runner = TestRunner(args.repo, test_command=config.agent.test_command)
     verifier = Verifier(test_runner, args.repo)
-    recovery_manager = RecoveryManager(model_client)
+    recovery_manager = RecoveryManager(model_client, model_router=model_router)
     context_manager = ContextManager()
     planner = Planner(model_client)
 
