@@ -2,9 +2,10 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import secrets
 import threading
-import time
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 import uuid
 
 from src.harness.approvals import ApprovalGate
@@ -38,6 +39,27 @@ from src.harness.verification.test_runner import TestRunner
 from src.harness.verification.verifier import Verifier
 
 _STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
+MAX_RUNS = 50
+_ALLOWED_ORIGIN_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_valid_origin(origin: str) -> bool:
+    if not origin:
+        return True
+    try:
+        host = (urlparse(origin).hostname or "").lower()
+    except Exception:
+        return False
+    return host in _ALLOWED_ORIGIN_HOSTS
+
+
+class _PendingApproval:
+    def __init__(self, approval_id: str, tool_name: str, arguments: Dict[str, Any]):
+        self.approval_id = approval_id
+        self.tool_name = tool_name
+        self.arguments = arguments
+        self.event = threading.Event()
+        self.approved: bool = False
 
 
 class RunRecord:
@@ -50,14 +72,54 @@ class RunRecord:
         self.evaluation_report: Dict[str, Any] = {}
         self.error: str = ""
         self.checkpoint_manager = checkpoint_manager
-        self._lock = threading.Lock()
+        self._cond = threading.Condition()
+        self._pending_approvals: Dict[str, _PendingApproval] = {}
 
     def add_event(self, event: HarnessEvent) -> None:
-        with self._lock:
+        with self._cond:
             self.events.append(event.model_dump())
+            self._cond.notify_all()
+
+    def set_finished(self, status: str, report: Optional[Dict[str, Any]] = None, error: str = "") -> None:
+        with self._cond:
+            if report is not None:
+                self.evaluation_report = dict(report)
+            if error:
+                self.error = error
+            self.status = status
+            self._cond.notify_all()
+
+    def wait_for_events(self, sent_count: int, timeout: float = 5.0) -> tuple[List[Dict[str, Any]], str]:
+        with self._cond:
+            if sent_count >= len(self.events) and self.status == "running":
+                self._cond.wait(timeout=timeout)
+            return list(self.events[sent_count:]), self.status
+
+    def request_approval(self, bus: EventBus, tool_name: str, arguments: Dict[str, Any], timeout: float = 120.0) -> bool:
+        approval_id = uuid.uuid4().hex[:8]
+        pending = _PendingApproval(approval_id, tool_name, arguments)
+        with self._cond:
+            self._pending_approvals[approval_id] = pending
+        bus.emit(
+            "approval_requested",
+            payload={"approval_id": approval_id, "tool": tool_name, "arguments": arguments},
+        )
+        pending.event.wait(timeout=timeout)
+        with self._cond:
+            self._pending_approvals.pop(approval_id, None)
+        return pending.approved
+
+    def resolve_approval(self, approval_id: str, approved: bool) -> bool:
+        with self._cond:
+            pending = self._pending_approvals.get(approval_id)
+            if pending is None:
+                return False
+            pending.approved = bool(approved)
+            pending.event.set()
+            return True
 
     def snapshot(self) -> Dict[str, Any]:
-        with self._lock:
+        with self._cond:
             return {
                 "run_id": self.run_id,
                 "repo_path": self.repo_path,
@@ -66,6 +128,10 @@ class RunRecord:
                 "error": self.error,
                 "events": list(self.events),
                 "checkpoints": self.checkpoint_manager.list_checkpoints(),
+                "pending_approvals": [
+                    {"approval_id": p.approval_id, "tool": p.tool_name, "arguments": p.arguments}
+                    for p in self._pending_approvals.values()
+                ],
                 "evaluation_report": dict(self.evaluation_report),
             }
 
@@ -109,9 +175,24 @@ def _build_registry(repo_path: str, test_command: str = "make test") -> ToolRegi
 
 
 class _ServerState:
-    def __init__(self) -> None:
+    def __init__(self, auth_token: str) -> None:
+        self.auth_token = auth_token
         self.runs: Dict[str, RunRecord] = {}
+        self.run_order: List[str] = []
         self.lock = threading.Lock()
+
+    def _evict_if_needed(self) -> None:
+        while len(self.run_order) >= MAX_RUNS:
+            evict_idx = None
+            for i, rid in enumerate(self.run_order):
+                rec = self.runs.get(rid)
+                if rec and rec.status != "running":
+                    evict_idx = i
+                    break
+            if evict_idx is None:
+                break
+            rid = self.run_order.pop(evict_idx)
+            self.runs.pop(rid, None)
 
     def start_run(self, payload: Dict[str, Any]) -> str:
         run_id = uuid.uuid4().hex[:10]
@@ -129,7 +210,9 @@ class _ServerState:
         cp_mgr = CheckpointManager(repo_path)
         record = RunRecord(run_id, repo_path, task, cp_mgr)
         with self.lock:
+            self._evict_if_needed()
             self.runs[run_id] = record
+            self.run_order.append(run_id)
 
         def _worker() -> None:
             try:
@@ -147,6 +230,11 @@ class _ServerState:
                 bus = EventBus(run_id=run_id)
                 bus.subscribe(record.add_event)
 
+                cb = (
+                    (lambda t_name, t_args: record.request_approval(bus, t_name, t_args))
+                    if approval_mode == "prompt"
+                    else None
+                )
                 orch = Orchestrator(
                     model_client=client,
                     tool_registry=_build_registry(repo_path, test_command),
@@ -157,7 +245,7 @@ class _ServerState:
                     model_router=router,
                     event_bus=bus,
                     repo_instructions=load_project_instructions(repo_path),
-                    approval_gate=ApprovalGate(mode=approval_mode),
+                    approval_gate=ApprovalGate(mode=approval_mode, callback=cb),
                     checkpoint_manager=cp_mgr,
                 )
                 spec = TaskSpec.from_text(task, source="ui")
@@ -171,18 +259,17 @@ class _ServerState:
                     },
                 )
                 final_state = orch.run(state)
-                record.evaluation_report = dict(final_state.evaluation_report)
-                record.status = final_state.status
+                record.set_finished(final_state.status, report=final_state.evaluation_report)
             except Exception as exc:
-                record.error = str(exc)
-                record.status = "failed"
+                record.set_finished("failed", error=str(exc))
 
         threading.Thread(target=_worker, daemon=True).start()
         return run_id
 
 
-def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
-    state = _ServerState()
+def create_server(host: str = "127.0.0.1", port: int = 8765, auth_token: Optional[str] = None) -> ThreadingHTTPServer:
+    token = auth_token or secrets.token_urlsafe(24)
+    state = _ServerState(auth_token=token)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -202,12 +289,24 @@ def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPSer
                 return {}
             return json.loads(self.rfile.read(length).decode("utf-8"))
 
+        def _check_post_auth(self) -> bool:
+            origin = self.headers.get("Origin", "")
+            if not _is_valid_origin(origin):
+                self._send_json(403, {"error": "Forbidden origin"})
+                return False
+            provided = self.headers.get("X-Cody-Token", "")
+            if not secrets.compare_digest(provided, state.auth_token):
+                self._send_json(403, {"error": "Missing or invalid X-Cody-Token"})
+                return False
+            return True
+
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
             if path == "/" or path == "/index.html":
                 index_file = os.path.join(_STATIC_DIR, "index.html")
-                with open(index_file, "rb") as f:
-                    content = f.read()
+                with open(index_file, "r", encoding="utf-8") as f:
+                    html = f.read().replace("__CODY_TOKEN__", state.auth_token)
+                content = html.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(content)))
@@ -238,16 +337,17 @@ def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPSer
                 self.send_header("Cache-Control", "no-cache")
                 self.end_headers()
                 sent = 0
-                while True:
-                    snap = record.snapshot()
-                    while sent < len(snap["events"]):
-                        ev = json.dumps(snap["events"][sent])
-                        self.wfile.write(f"data: {ev}\n\n".encode("utf-8"))
-                        self.wfile.flush()
-                        sent += 1
-                    if snap["status"] != "running" and sent >= len(snap["events"]):
-                        break
-                    time.sleep(0.15)
+                try:
+                    while True:
+                        new_events, status = record.wait_for_events(sent, timeout=5.0)
+                        for ev_dict in new_events:
+                            self.wfile.write(f"data: {json.dumps(ev_dict)}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                            sent += 1
+                        if status != "running" and not new_events:
+                            break
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 return
 
             if path.startswith("/api/runs/"):
@@ -262,6 +362,8 @@ def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPSer
             self._send_json(404, {"error": "Not found"})
 
         def do_POST(self) -> None:
+            if not self._check_post_auth():
+                return
             path = self.path.split("?", 1)[0]
             if path == "/api/runs":
                 try:
@@ -274,6 +376,19 @@ def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPSer
                     return
                 run_id = state.start_run(payload)
                 self._send_json(201, {"run_id": run_id})
+                return
+
+            if path.startswith("/api/runs/") and path.endswith("/approve"):
+                run_id = path[len("/api/runs/") : -len("/approve")].strip("/")
+                record = state.runs.get(run_id)
+                if not record:
+                    self._send_json(404, {"error": "Run not found"})
+                    return
+                body = self._read_json()
+                approval_id = str(body.get("approval_id") or "")
+                approved = bool(body.get("approved", False))
+                ok = record.resolve_approval(approval_id, approved)
+                self._send_json(200 if ok else 404, {"resolved": ok, "approval_id": approval_id})
                 return
 
             if path.startswith("/api/runs/") and path.endswith("/rollback"):
@@ -290,7 +405,9 @@ def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPSer
 
             self._send_json(404, {"error": "Not found"})
 
-    return ThreadingHTTPServer((host, port), Handler)
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.auth_token = token  # type: ignore[attr-defined]
+    return server
 
 
 def main() -> None:

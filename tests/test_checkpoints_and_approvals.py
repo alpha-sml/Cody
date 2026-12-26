@@ -49,3 +49,27 @@ def test_checkpoint_manager_create_list_restore(tmp_path):
     assert target.read_text() == "VALUE = 1\n"
 
     assert mgr.restore("nonexistent") is False
+
+
+def test_checkpoint_restore_cleans_new_untracked_only(tmp_path):
+    tracked = tmp_path / "app.py"
+    tracked.write_text("VALUE = 1\n")
+    user_untracked = tmp_path / "notes.txt"
+    user_untracked.write_text("keep me\n")
+    subprocess.run(["git", "init", "-q"], cwd=str(tmp_path), check=True)
+    subprocess.run(["git", "config", "user.email", "t@t.com"], cwd=str(tmp_path), check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(tmp_path), check=True)
+    subprocess.run(["git", "add", "app.py"], cwd=str(tmp_path), check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=str(tmp_path), check=True)
+
+    mgr = CheckpointManager(str(tmp_path))
+    cp = mgr.create_checkpoint("before_cody")
+
+    cody_created = tmp_path / "generated.py"
+    cody_created.write_text("x = 42\n")
+    tracked.write_text("VALUE = 99\n")
+
+    assert mgr.restore(cp) is True
+    assert tracked.read_text() == "VALUE = 1\n"
+    assert user_untracked.exists()
+    assert not cody_created.exists()

@@ -44,6 +44,7 @@
       <label>Approval Policy</label>
       <select id="approvalMode">
         <option value="auto">auto</option>
+        <option value="prompt">prompt (interactive)</option>
         <option value="deny_shell">deny_shell</option>
       </select>
       <label>Task</label>
@@ -63,6 +64,8 @@
     </div>
   </div>
   <script>
+    const CODY_TOKEN = "__CODY_TOKEN__";
+    const authHeaders = () => ({ "Content-Type": "application/json", "X-Cody-Token": CODY_TOKEN });
     const $ = (id) => document.getElementById(id);
     $("runBtn").onclick = async () => {
       $("events").innerHTML = "";
@@ -70,7 +73,7 @@
       $("status").textContent = "starting";
       const res = await fetch("/api/runs", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders(),
         body: JSON.stringify({
           provider: $("provider").value,
           api_key: $("apiKey").value,
@@ -89,6 +92,23 @@
         const div = document.createElement("div");
         div.className = "event";
         div.innerHTML = `<span class="badge">${ev.event_type}</span>[${ev.phase} #${ev.iteration}] ${JSON.stringify(ev.payload)}`;
+        if (ev.event_type === "approval_requested") {
+          const aid = ev.payload.approval_id;
+          [true, false].forEach((approved) => {
+            const btn = document.createElement("button");
+            btn.textContent = approved ? "Approve" : "Deny";
+            btn.style.marginLeft = "8px";
+            btn.onclick = async () => {
+              await fetch(`/api/runs/${run_id}/approve`, {
+                method: "POST",
+                headers: authHeaders(),
+                body: JSON.stringify({ approval_id: aid, approved }),
+              });
+              btn.parentElement.querySelectorAll("button").forEach((x) => x.disabled = true);
+            };
+            div.appendChild(btn);
+          });
+        }
         $("events").appendChild(div);
       };
       es.onerror = async () => {
@@ -106,7 +126,7 @@
           b.onclick = async () => {
             await fetch(`/api/runs/${run_id}/rollback`, {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
+              headers: authHeaders(),
               body: JSON.stringify({ checkpoint_id: cp.checkpoint_id }),
             });
             b.textContent = `Restored ${cp.checkpoint_id}`;
