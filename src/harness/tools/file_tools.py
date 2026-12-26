@@ -1,5 +1,6 @@
 from .base import BaseTool, ToolResult
 from .env import sanitized_env
+import difflib
 import os
 import subprocess
 from typing import Dict, Any, Optional
@@ -266,4 +267,70 @@ class ApplyPatchTool(BaseTool):
                 "patch": {"type": "string"}
             },
             "required": ["path", "patch"]
+        }
+
+
+class FileEditTool(BaseTool):
+    name = "file_edit"
+    description = "Apply a surgical search-and-replace edit to an existing file."
+    category = "MUTATING"
+
+    def __init__(self, repo_path: str):
+        self.repo_path = repo_path
+
+    def execute(
+        self,
+        path: str,
+        old_str: str,
+        new_str: str,
+        replace_all: bool = False,
+        **kwargs: Any,
+    ) -> ToolResult:
+        try:
+            if not old_str:
+                return self.error_result("old_str must be non-empty.")
+
+            safe_p = safe_path(self.repo_path, path)
+            if not os.path.isfile(safe_p):
+                return self.error_result(f"File not found: {path}")
+
+            with open(safe_p, "r") as f:
+                original = f.read()
+
+            occurrences = original.count(old_str)
+            if occurrences == 0:
+                return self.error_result(f"old_str not found in {path}.")
+            if occurrences > 1 and not replace_all:
+                return self.error_result(
+                    f"old_str matched {occurrences} times in {path}. "
+                    "Provide more surrounding context or set replace_all=true."
+                )
+
+            updated = original.replace(old_str, new_str) if replace_all else original.replace(old_str, new_str, 1)
+            replacements = occurrences if replace_all else 1
+
+            with open(safe_p, "w") as f:
+                f.write(updated)
+
+            diff_lines = difflib.unified_diff(
+                original.splitlines(keepends=True),
+                updated.splitlines(keepends=True),
+                fromfile=f"a/{path}",
+                tofile=f"b/{path}",
+            )
+            diff = _bounded_output("".join(diff_lines))
+            return self.success_result(path=path, replacements=replacements, diff=diff)
+        except Exception as e:
+            return self.error_result(str(e))
+
+    def get_parameters_schema(self) -> Dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "old_str": {"type": "string"},
+                "new_str": {"type": "string"},
+                "replace_all": {"type": "boolean"},
+            },
+            "required": ["path", "old_str", "new_str"],
         }

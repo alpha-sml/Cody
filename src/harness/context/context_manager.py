@@ -4,9 +4,72 @@ import re
 import os
 
 
+class ConversationHistory:
+    """Cache-friendly multi-turn history with deterministic observation masking."""
+
+    def __init__(self) -> None:
+        self._static_system: str = ""
+        self._static_repo_context: str = ""
+        self._turns: List[Dict[str, Any]] = []
+
+    def set_static_prefix(self, system_prompt: str, repo_context: str = "") -> None:
+        """Set the immutable prefix once at run start so provider prompt caches stay warm."""
+        self._static_system = system_prompt
+        self._static_repo_context = repo_context
+
+    def append_turn(
+        self,
+        role: str,
+        content: Any,
+        tool_name: Optional[str] = None,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        entry: Dict[str, Any] = {
+            "role": role,
+            "content": content if isinstance(content, str) else json.dumps(content),
+        }
+        if tool_name:
+            entry["tool_name"] = tool_name
+        if meta:
+            entry["meta"] = dict(meta)
+        self._turns.append(entry)
+
+    def build_messages(
+        self,
+        keep_recent_observations: int = 4,
+        mask_threshold_chars: int = 400,
+    ) -> List[Dict[str, Any]]:
+        messages: List[Dict[str, Any]] = []
+        if self._static_system:
+            messages.append({"role": "system", "content": self._static_system})
+        if self._static_repo_context:
+            messages.append({"role": "user", "content": self._static_repo_context})
+
+        tool_indices = [i for i, t in enumerate(self._turns) if t.get("role") == "tool"]
+        keep_set = set(tool_indices[-keep_recent_observations:]) if keep_recent_observations > 0 else set()
+
+        for i, turn in enumerate(self._turns):
+            role = turn["role"]
+            content = turn["content"]
+            if role == "tool" and i not in keep_set and len(content) > mask_threshold_chars:
+                label = turn.get("tool_name") or "tool"
+                content = f"[masked: {label} ({len(content)} chars omitted)]"
+            msg: Dict[str, Any] = {"role": role, "content": content}
+            if role == "tool" and turn.get("tool_name"):
+                msg["name"] = turn["tool_name"]
+            messages.append(msg)
+        return messages
+
+    def clear(self) -> None:
+        self._static_system = ""
+        self._static_repo_context = ""
+        self._turns.clear()
+
+
 class ContextManager:
     def __init__(self, max_files: int = 10):
         self.max_files = max_files
+        self.history = ConversationHistory()
         self.repository_tree: str = ""
         self.relevant_files: List[str] = []
         self.file_contents: Dict[str, str] = {}
@@ -183,4 +246,5 @@ class ContextManager:
         self.errors = []
         self.git_status = ""
         self.git_diff = ""
+        self.history.clear()
 
