@@ -11,6 +11,8 @@ from pydantic import BaseModel, Field
 from benchmarks.tasks import BenchmarkTask, get_tasks, materialize_task
 from src.harness.context.context_manager import ContextManager
 from src.harness.context.instructions import load_project_instructions
+from src.harness.agents.coordinator import DecisionCoordinator
+from src.harness.decision.system1 import build_decision_engine
 from src.harness.events import EventBus, JsonlTrajectorySink
 from src.harness.model.base import BaseModelClient
 from src.harness.model.client import get_client
@@ -182,6 +184,7 @@ def run_benchmark(
     output_dir: str = "",
     mock_mode: bool = False,
     max_iterations: int = 15,
+    mode: str = "single",
     client_factory: Optional[Callable[[BenchmarkTask], BaseModelClient]] = None,
 ) -> BenchmarkReport:
     if output_dir:
@@ -222,18 +225,6 @@ def run_benchmark(
                 test_cmd = f"{sys.executable} -m pytest -q"
             registry = _build_registry(repo_path, test_cmd)
             verifier = Verifier(TestRunner(repo_path, test_command=test_cmd), repo_path)
-            orch = Orchestrator(
-                model_client=client,
-                tool_registry=registry,
-                verifier=verifier,
-                recovery_manager=RecoveryManager(client, model_router=router),
-                context_manager=ContextManager(),
-                planner=Planner(client),
-                max_iterations=max_iterations,
-                model_router=router,
-                event_bus=event_bus,
-                repo_instructions=load_project_instructions(repo_path),
-            )
             task_spec = TaskSpec.from_text(task.prompt, source="benchmark")
             state = State(
                 task=task.prompt,
@@ -242,9 +233,35 @@ def run_benchmark(
                 evaluation_report={
                     "model_provider": "mock" if mock_mode else provider,
                     "model_name": getattr(client, "model_name", None) or model,
+                    "mode": mode,
                 },
             )
-            final_state = orch.run(state)
+            if mode == "multi_agent":
+                coord = DecisionCoordinator(
+                    model_router=router,
+                    tool_registry=registry,
+                    verifier=verifier,
+                    repo_path=repo_path,
+                    system1=build_decision_engine("local"),
+                    event_bus=event_bus,
+                    repo_instructions=load_project_instructions(repo_path),
+                    max_iterations=max_iterations,
+                )
+                final_state = coord.run(state)
+            else:
+                orch = Orchestrator(
+                    model_client=client,
+                    tool_registry=registry,
+                    verifier=verifier,
+                    recovery_manager=RecoveryManager(client, model_router=router),
+                    context_manager=ContextManager(),
+                    planner=Planner(client),
+                    max_iterations=max_iterations,
+                    model_router=router,
+                    event_bus=event_bus,
+                    repo_instructions=load_project_instructions(repo_path),
+                )
+                final_state = orch.run(state)
             report = final_state.evaluation_report
             usage_summary = router.usage_summary()
             edit_attempts, edit_failures, edit_apply_rate = _compute_edit_stats(final_state)
@@ -304,6 +321,7 @@ def main() -> None:
     parser.add_argument("--tasks", nargs="*", default=None)
     parser.add_argument("--output-dir", default="")
     parser.add_argument("--max-iterations", type=int, default=15)
+    parser.add_argument("--mode", default="single", choices=["single", "multi_agent"])
     parser.add_argument("--mock", action="store_true")
     args = parser.parse_args()
 
@@ -318,6 +336,7 @@ def main() -> None:
         output_dir=args.output_dir,
         mock_mode=args.mock,
         max_iterations=args.max_iterations,
+        mode=args.mode,
     )
     print(json.dumps(report.summary, indent=2))
 

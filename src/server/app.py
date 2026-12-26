@@ -9,7 +9,11 @@ from urllib.parse import urlparse
 import uuid
 
 from src.harness.approvals import ApprovalGate
+from src.harness.agents.base import build_scoped_registry
+from src.harness.agents.coordinator import DecisionCoordinator
 from src.harness.checkpoints import CheckpointManager
+from src.harness.decision.system1 import build_decision_engine
+from src.harness.modes.registry import list_modes, select_mode
 from src.harness.context.context_manager import ContextManager
 from src.harness.context.instructions import load_project_instructions
 from src.harness.events import EventBus, HarnessEvent
@@ -212,6 +216,8 @@ class _ServerState:
         base_url = str(payload.get("base_url") or "").strip()
         local_model = str(payload.get("local_model") or "").strip()
         approval_mode = str(payload.get("approval_mode") or "auto").strip()
+        mode_name = str(payload.get("mode") or "single").strip()
+        decision_engine = str(payload.get("decision_engine") or "local").strip()
         mock_mode = bool(payload.get("mock_mode", False))
         test_command = str(payload.get("test_command") or "make test").strip()
 
@@ -242,24 +248,25 @@ class _ServerState:
                 if self.store is not None:
                     bus.subscribe(lambda ev: self.store.append_event(run_id, ev.model_dump()))
 
+                system1 = build_decision_engine(decision_engine)
+                registry = _build_registry(repo_path, test_command)
+                repo_instructions = load_project_instructions(repo_path)
+                mode_spec = None
+                use_multi_agent = mode_name == "multi_agent"
+                if mode_name not in {"single", "multi_agent"}:
+                    mode_spec = select_mode(mode_name, task, system1=system1)
+                    registry = build_scoped_registry(registry, set(mode_spec.allowed_tools))
+                    use_multi_agent = mode_spec.execution_style == "multi_agent"
+                    if mode_spec.system_prompt_addon:
+                        repo_instructions = f"{repo_instructions}\n\n{mode_spec.system_prompt_addon}".strip()
+
+                effective_approval = approval_mode or (mode_spec.default_approval_mode if mode_spec else "auto")
                 cb = (
                     (lambda t_name, t_args: record.request_approval(bus, t_name, t_args))
-                    if approval_mode == "prompt"
+                    if effective_approval == "prompt"
                     else None
                 )
-                orch = Orchestrator(
-                    model_client=client,
-                    tool_registry=_build_registry(repo_path, test_command),
-                    verifier=Verifier(TestRunner(repo_path, test_command=test_command), repo_path),
-                    recovery_manager=RecoveryManager(client, model_router=router),
-                    context_manager=ContextManager(),
-                    planner=Planner(client),
-                    model_router=router,
-                    event_bus=bus,
-                    repo_instructions=load_project_instructions(repo_path),
-                    approval_gate=ApprovalGate(mode=approval_mode, callback=cb),
-                    checkpoint_manager=cp_mgr,
-                )
+                verifier = Verifier(TestRunner(repo_path, test_command=test_command), repo_path)
                 spec = TaskSpec.from_text(task, source="ui")
                 state = State(
                     task=task,
@@ -268,9 +275,37 @@ class _ServerState:
                     evaluation_report={
                         "model_provider": "mock" if mock_mode else provider,
                         "model_name": getattr(client, "model_name", None) or model,
+                        "mode": mode_spec.name if mode_spec else mode_name,
                     },
                 )
-                final_state = orch.run(state)
+                if use_multi_agent:
+                    coord = DecisionCoordinator(
+                        model_router=router,
+                        tool_registry=registry,
+                        verifier=verifier,
+                        repo_path=repo_path,
+                        system1=system1,
+                        event_bus=bus,
+                        repo_instructions=repo_instructions,
+                        approval_gate=ApprovalGate(mode=effective_approval, callback=cb),
+                        checkpoint_manager=cp_mgr,
+                    )
+                    final_state = coord.run(state)
+                else:
+                    orch = Orchestrator(
+                        model_client=client,
+                        tool_registry=registry,
+                        verifier=verifier,
+                        recovery_manager=RecoveryManager(client, model_router=router),
+                        context_manager=ContextManager(),
+                        planner=Planner(client),
+                        model_router=router,
+                        event_bus=bus,
+                        repo_instructions=repo_instructions,
+                        approval_gate=ApprovalGate(mode=effective_approval, callback=cb),
+                        checkpoint_manager=cp_mgr,
+                    )
+                    final_state = orch.run(state)
                 record.set_finished(final_state.status, report=final_state.evaluation_report)
                 if self.store is not None:
                     self.store.save_run(run_id, repo_path, task, final_state.status, evaluation_report=final_state.evaluation_report)
@@ -338,6 +373,10 @@ def create_server(
 
             if path == "/api/health":
                 self._send_json(200, {"status": "ok", "version": "2.0"})
+                return
+
+            if path == "/api/modes":
+                self._send_json(200, {"modes": [m.model_dump() for m in list_modes()]})
                 return
 
             if path == "/api/providers":

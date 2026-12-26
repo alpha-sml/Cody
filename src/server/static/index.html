@@ -43,6 +43,16 @@
       <input id="localModel" placeholder="qwen2.5-coder:3b" />
       <label>Target Repository Path</label>
       <input id="repoPath" value="." />
+      <label>Mode / Specialization</label>
+      <select id="mode">
+        <option value="auto">auto (System 1 routed)</option>
+        <option value="builder">builder (multi-agent)</option>
+        <option value="planner">planner (read-only)</option>
+        <option value="tester">tester (multi-agent)</option>
+        <option value="security">security (read-only audit)</option>
+        <option value="quant">quant (finance multi-agent)</option>
+        <option value="single">single (classic loop)</option>
+      </select>
       <label>Approval Policy</label>
       <select id="approvalMode">
         <option value="auto">auto</option>
@@ -82,6 +92,7 @@
           model: $("model").value,
           local_model: $("localModel").value,
           repo_path: $("repoPath").value,
+          mode: $("mode").value,
           approval_mode: $("approvalMode").value,
           task: $("task").value,
         }),

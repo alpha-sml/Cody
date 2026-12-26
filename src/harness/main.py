@@ -18,6 +18,11 @@ from .recovery.recovery import RecoveryManager
 from .context.context_manager import ContextManager
 from .context.instructions import load_project_instructions
 from .events import EventBus, JsonlTrajectorySink, StdoutJsonlSink
+from .approvals import ApprovalGate
+from .agents.base import build_scoped_registry
+from .agents.coordinator import DecisionCoordinator
+from .decision.system1 import build_decision_engine
+from .modes.registry import MODE_SPECS, select_mode
 from .planner import Planner
 from .orchestrator import Orchestrator
 
@@ -88,6 +93,20 @@ def main():
     parser.add_argument("--trace-dir", type=str, default="", help="Write JSONL trajectory events to this directory")
     parser.add_argument("--events-stdout", action="store_true", help="Stream HarnessEvents as JSONL lines to stdout")
     parser.add_argument("--local-model", type=str, default="", help="Attach a local Ollama model for fast_router/summarizer roles")
+    parser.add_argument(
+        "--mode",
+        type=str,
+        default="single",
+        choices=["single", "multi_agent", "auto"] + sorted(MODE_SPECS.keys()),
+        help="Execution mode or specialization profile (default: single)",
+    )
+    parser.add_argument(
+        "--decision-engine",
+        type=str,
+        default="local",
+        choices=["local", "laya"],
+        help="System 1 decision engine backend (default: local)",
+    )
     args = parser.parse_args()
 
     task_spec = _resolve_task(args)
@@ -176,23 +195,19 @@ def main():
 
     test_runner = TestRunner(args.repo, test_command=config.agent.test_command)
     verifier = Verifier(test_runner, args.repo)
-    recovery_manager = RecoveryManager(model_client, model_router=model_router)
-    context_manager = ContextManager()
-    planner = Planner(model_client)
+    max_iters = int(os.environ.get("CODY_MAX_ITERATIONS", config.agent.max_iterations))
+    system1 = build_decision_engine(args.decision_engine)
 
-    orchestrator = Orchestrator(
-        model_client=model_client,
-        tool_registry=registry,
-        verifier=verifier,
-        recovery_manager=recovery_manager,
-        context_manager=context_manager,
-        planner=planner,
-        max_iterations=int(os.environ.get("CODY_MAX_ITERATIONS", config.agent.max_iterations)),
-        max_recovery_attempts=config.agent.max_recovery_attempts,
-        model_router=model_router,
-        event_bus=event_bus,
-        repo_instructions=repo_instructions,
-    )
+    mode_spec = None
+    use_multi_agent = args.mode == "multi_agent"
+    if args.mode not in {"single", "multi_agent"}:
+        mode_spec = select_mode(args.mode, task_spec.description, system1=system1)
+        registry = build_scoped_registry(registry, set(mode_spec.allowed_tools))
+        use_multi_agent = mode_spec.execution_style == "multi_agent"
+        if mode_spec.system_prompt_addon:
+            repo_instructions = f"{repo_instructions}\n\n{mode_spec.system_prompt_addon}".strip()
+
+    approval_gate = ApprovalGate(mode=mode_spec.default_approval_mode) if mode_spec else None
 
     state = State(
         task=task_spec.description,
@@ -201,11 +216,44 @@ def main():
         evaluation_report={
             "model_provider": provider,
             "model_name": getattr(model_client, "model_name", None) or model_name,
+            "mode": mode_spec.name if mode_spec else args.mode,
         },
     )
 
     print(f"Starting harness for task: {task_spec.summary}")
-    final_state = orchestrator.run(state)
+    if use_multi_agent:
+        coordinator = DecisionCoordinator(
+            model_router=model_router,
+            tool_registry=registry,
+            verifier=verifier,
+            repo_path=args.repo,
+            system1=system1,
+            event_bus=event_bus,
+            repo_instructions=repo_instructions,
+            approval_gate=approval_gate,
+            max_iterations=max_iters,
+            max_recovery_attempts=config.agent.max_recovery_attempts,
+        )
+        final_state = coordinator.run(state)
+    else:
+        recovery_manager = RecoveryManager(model_client, model_router=model_router)
+        context_manager = ContextManager()
+        planner = Planner(model_client)
+        orchestrator = Orchestrator(
+            model_client=model_client,
+            tool_registry=registry,
+            verifier=verifier,
+            recovery_manager=recovery_manager,
+            context_manager=context_manager,
+            planner=planner,
+            max_iterations=max_iters,
+            max_recovery_attempts=config.agent.max_recovery_attempts,
+            model_router=model_router,
+            event_bus=event_bus,
+            repo_instructions=repo_instructions,
+            approval_gate=approval_gate,
+        )
+        final_state = orchestrator.run(state)
     print(f"Finished with status: {final_state.status}")
     print(f"Final Result: {final_state.final_result}")
     print(f"Evaluation: {json.dumps(final_state.evaluation_report, sort_keys=True)}")
