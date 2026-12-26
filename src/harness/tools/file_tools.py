@@ -1,4 +1,5 @@
 from .base import BaseTool, ToolResult
+from .diagnostics import check_file_diagnostics
 from .env import sanitized_env
 import difflib
 import os
@@ -319,7 +320,11 @@ class FileEditTool(BaseTool):
                 tofile=f"b/{path}",
             )
             diff = _bounded_output("".join(diff_lines))
-            return self.success_result(path=path, replacements=replacements, diff=diff)
+            diag = check_file_diagnostics(safe_p)
+            extra: Dict[str, Any] = {"path": path, "replacements": replacements, "diff": diff}
+            if diag:
+                extra["diagnostics"] = diag
+            return self.success_result(**extra)
         except Exception as e:
             return self.error_result(str(e))
 

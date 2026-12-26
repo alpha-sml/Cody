@@ -9,6 +9,7 @@ from .events import EventBus
 from .model.base import BaseModelClient
 from .model.router import ModelRouter
 from .decision.triage import ContextTriager
+from .context.repo_map import build_repo_map
 from .approvals import ApprovalGate
 from .checkpoints import CheckpointManager
 from concurrent.futures import ThreadPoolExecutor
@@ -519,7 +520,10 @@ class Orchestrator:
                         self._record_error(state, "Repository tree discovery returned an invalid result.")
                 self._capture_baseline(state)
                 if hasattr(self.context_manager, "history"):
+                    repo_map = build_repo_map(state.repo_path) if state.repo_path else ""
                     repo_ctx = f"Task: {state.task}\nRepository tree:\n{self.context_manager.repository_tree}"
+                    if repo_map:
+                        repo_ctx = f"{repo_ctx}\n\nRepository symbol map:\n{repo_map}"
                     self.context_manager.history.set_static_prefix(
                         self._build_execution_system_prompt(),
                         repo_ctx,
