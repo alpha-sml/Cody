@@ -1,11 +1,23 @@
 model:
-  # Supported evaluation providers: "deepseek" (default) or "qwen"
+  # Supported providers: "deepseek", "qwen", "openai", "openrouter", "ollama", "openai_compat"
   name: "deepseek-flash"
   provider: "deepseek"
   max_tokens: 8192
+  # base_url: "http://localhost:11434/v1"
 
 agent:
   max_iterations: 15
   timeout_seconds: 60
   max_recovery_attempts: 3
   test_command: "make test"
+
+# Optional role-specific models (e.g. local small OSS models via Ollama)
+# roles:
+#   fast_router:
+#     provider: "ollama"
+#     name: "qwen2.5-coder:3b"
+#     base_url: "http://localhost:11434/v1"
+#   summarizer:
+#     provider: "ollama"
+#     name: "qwen2.5-coder:3b"
+#     base_url: "http://localhost:11434/v1"

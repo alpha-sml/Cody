@@ -439,19 +439,19 @@ def test_missing_required_api_key_configuration(monkeypatch):
 
 
 
-@pytest.mark.parametrize("bad_provider", ["openai", "anthropic", "gemini", "llama"])
+@pytest.mark.parametrize("bad_provider", ["anthropic", "gemini", "llama", "unknown_vendor"])
 def test_unsupported_providers_rejected(bad_provider):
-    """Evaluation rejects all providers outside deepseek and qwen."""
+    """Reject providers outside SUPPORTED_PROVIDERS."""
     with pytest.raises(ValueError, match="Unknown provider"):
         get_client("model", bad_provider)
 
 
 def test_unsupported_provider_rejected_even_in_mock_mode():
-    """Mock mode cannot bypass approved provider validation."""
+    """Mock mode cannot bypass supported provider validation."""
     os.environ["MOCK_MODEL"] = "true"
-    os.environ["CODY_PROVIDER"] = "openai"
+    os.environ["CODY_PROVIDER"] = "unknown_vendor"
     with pytest.raises(ValueError, match="Unknown provider"):
-        get_client("model", "openai")
+        get_client("model", "unknown_vendor")
 
 
 def test_provider_precedence_matrix(monkeypatch):

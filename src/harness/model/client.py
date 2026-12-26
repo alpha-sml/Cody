@@ -1,6 +1,8 @@
 import os
+from typing import Optional
 from .base import BaseModelClient
-from .providers import MockClient, DeepSeekClient, QwenClient
+from .providers import MockClient, DeepSeekClient, QwenClient, OpenAICompatClient
+from .router import ModelRouter
 
 # Known valid models per provider. Used for placeholder detection only —
 # any non-placeholder string is accepted to allow committee-prescribed models.
@@ -22,6 +24,9 @@ def _resolve_api_key(provider: str) -> str:
     if provider_key:
         return provider_key
 
+    if provider == "ollama":
+        return ""
+
     raise ValueError(
         f"No API key found. Set AI_API_KEY (preferred) or {provider.upper()}_API_KEY."
     )
@@ -39,11 +44,14 @@ def validate_model_name(model_name: str) -> str:
     return model_name.strip()
 
 
-SUPPORTED_PROVIDERS = frozenset(["deepseek", "qwen"])
+SUPPORTED_PROVIDERS = frozenset(["deepseek", "qwen", "openai", "openrouter", "ollama", "openai_compat"])
 
 DEFAULT_PROVIDER_MODELS = {
     "deepseek": "deepseek-flash",
     "qwen": "qwen-plus",
+    "openai": "gpt-4o-mini",
+    "openrouter": "openai/gpt-4o-mini",
+    "ollama": "qwen2.5-coder:7b",
 }
 
 # Ordered prefix -> provider mapping used for model-name inference.
@@ -82,7 +90,7 @@ def validate_model_for_provider(model_name: str, provider: str) -> None:
             )
 
 
-def get_client(model_name: str = "", provider: str = "deepseek") -> BaseModelClient:
+def get_client(model_name: str = "", provider: str = "deepseek", base_url: Optional[str] = None) -> BaseModelClient:
     """Resolve provider/model and return the appropriate client.
 
     Resolution order:
@@ -152,3 +160,27 @@ def get_client(model_name: str = "", provider: str = "deepseek") -> BaseModelCli
         return DeepSeekClient(api_key, model_name)
     elif provider == "qwen":
         return QwenClient(api_key, model_name)
+    elif provider in {"openai", "openrouter", "ollama", "openai_compat"}:
+        resolved_base_url = base_url or os.environ.get(f"{provider.upper()}_BASE_URL") or os.environ.get("CODY_BASE_URL")
+        return OpenAICompatClient(
+            api_key=api_key,
+            model_name=model_name,
+            base_url=resolved_base_url,
+            provider_name=provider,
+        )
+
+
+def get_router(config, primary_client: BaseModelClient) -> ModelRouter:
+    """Build a ModelRouter from config.roles, falling back to primary_client on missing/invalid roles."""
+    role_clients = {}
+    roles = getattr(config, "roles", None) or {}
+    for role_name, role_cfg in roles.items():
+        try:
+            role_clients[role_name] = get_client(
+                model_name=role_cfg.name,
+                provider=role_cfg.provider,
+                base_url=role_cfg.base_url,
+            )
+        except Exception:
+            continue
+    return ModelRouter(primary=primary_client, role_clients=role_clients)

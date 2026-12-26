@@ -262,9 +262,9 @@ class TestEvaluatorSmoke:
         assert '"model_name": "qwen-plus"' in output
 
     def test_evaluator_unsupported_provider_exits(self, monkeypatch, tmp_path, capsys):
-        """Selecting an unapproved evaluation provider exits with clear error."""
+        """Selecting an unsupported provider exits with clear error."""
         monkeypatch.setenv("AI_API_KEY", "fake-test-key")
-        monkeypatch.setenv("CODY_PROVIDER", "openai")
+        monkeypatch.setenv("CODY_PROVIDER", "unknown_vendor")
         monkeypatch.setattr(sys, "argv", ["cody", "--repo", str(tmp_path), "--task", "Test invalid"])
 
         with pytest.raises(SystemExit) as exit_info:
