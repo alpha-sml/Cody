@@ -39,6 +39,7 @@ from src.harness.tools.registry import ToolRegistry
 from src.harness.tools.shell import ShellTool
 from src.harness.verification.test_runner import TestRunner
 from src.harness.verification.verifier import Verifier
+from src.server.storage import RunStore
 
 _STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 MAX_RUNS = 50
@@ -181,8 +182,9 @@ def _build_registry(repo_path: str, test_command: str = "make test") -> ToolRegi
 
 
 class _ServerState:
-    def __init__(self, auth_token: str) -> None:
+    def __init__(self, auth_token: str, store: Optional[RunStore] = None) -> None:
         self.auth_token = auth_token
+        self.store = store
         self.runs: Dict[str, RunRecord] = {}
         self.run_order: List[str] = []
         self.lock = threading.Lock()
@@ -219,6 +221,8 @@ class _ServerState:
             self._evict_if_needed()
             self.runs[run_id] = record
             self.run_order.append(run_id)
+        if self.store is not None:
+            self.store.save_run(run_id, repo_path, task, "running")
 
         def _worker() -> None:
             try:
@@ -235,6 +239,8 @@ class _ServerState:
                 router = ModelRouter(primary=client, role_clients=role_clients)
                 bus = EventBus(run_id=run_id)
                 bus.subscribe(record.add_event)
+                if self.store is not None:
+                    bus.subscribe(lambda ev: self.store.append_event(run_id, ev.model_dump()))
 
                 cb = (
                     (lambda t_name, t_args: record.request_approval(bus, t_name, t_args))
@@ -266,16 +272,26 @@ class _ServerState:
                 )
                 final_state = orch.run(state)
                 record.set_finished(final_state.status, report=final_state.evaluation_report)
+                if self.store is not None:
+                    self.store.save_run(run_id, repo_path, task, final_state.status, evaluation_report=final_state.evaluation_report)
             except Exception as exc:
                 record.set_finished("failed", error=str(exc))
+                if self.store is not None:
+                    self.store.save_run(run_id, repo_path, task, "failed", error=str(exc))
 
         threading.Thread(target=_worker, daemon=True).start()
         return run_id
 
 
-def create_server(host: str = "127.0.0.1", port: int = 8765, auth_token: Optional[str] = None) -> ThreadingHTTPServer:
+def create_server(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    auth_token: Optional[str] = None,
+    db_path: Optional[str] = None,
+) -> ThreadingHTTPServer:
     token = auth_token or secrets.token_urlsafe(24)
-    state = _ServerState(auth_token=token)
+    store = RunStore(db_path) if db_path else None
+    state = _ServerState(auth_token=token, store=store)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -356,13 +372,27 @@ def create_server(host: str = "127.0.0.1", port: int = 8765, auth_token: Optiona
                     pass
                 return
 
+            if path == "/api/runs":
+                if state.store is not None:
+                    runs = state.store.list_runs(limit=25)
+                else:
+                    with state.lock:
+                        runs = [state.runs[rid].snapshot() for rid in reversed(state.run_order[-25:]) if rid in state.runs]
+                self._send_json(200, {"runs": runs})
+                return
+
             if path.startswith("/api/runs/"):
                 run_id = path[len("/api/runs/") :].strip("/")
                 record = state.runs.get(run_id)
-                if not record:
-                    self._send_json(404, {"error": "Run not found"})
+                if record:
+                    self._send_json(200, record.snapshot())
                     return
-                self._send_json(200, record.snapshot())
+                if state.store is not None:
+                    stored = state.store.get_run(run_id)
+                    if stored:
+                        self._send_json(200, stored)
+                        return
+                self._send_json(404, {"error": "Run not found"})
                 return
 
             self._send_json(404, {"error": "Not found"})
@@ -420,9 +450,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Cody v2 lightweight local UI server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--db-path", default=".cody/ui_runs.db")
     args = parser.parse_args()
 
-    server = create_server(args.host, args.port)
+    server = create_server(args.host, args.port, db_path=args.db_path)
     print(f"Cody v2 UI running at http://{args.host}:{args.port}")
     try:
         server.serve_forever()
