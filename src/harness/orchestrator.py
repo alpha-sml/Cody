@@ -6,6 +6,7 @@ from .recovery.recovery import RecoveryManager
 from .context.context_manager import ContextManager
 from .planner import Planner
 from .events import EventBus
+from .model.base import BaseModelClient
 from .model.router import ModelRouter
 from .decision.triage import ContextTriager
 from .approvals import ApprovalGate
@@ -66,6 +67,26 @@ class Orchestrator:
                 phase=state.phase,
                 payload=payload or {},
             )
+
+    def _build_execution_system_prompt(self) -> str:
+        sys_prompt = (
+            "You are an autonomous coding agent. Use available tools to complete the task. "
+            "To modify existing files, prefer surgical 'file_edit' (search-and-replace); "
+            "use 'file_write' only to create new files or replace entire files. "
+            "If files needed to resolve the task are already present in context, do not re-read them; "
+            "proceed directly to modify the files. Once the fix is applied, run tests or verify, then call finish."
+        )
+        if self.repo_instructions:
+            sys_prompt = f"{sys_prompt}\n\n{self.repo_instructions}"
+        return sys_prompt
+
+    def _supports_native_messages(self, client: Any) -> bool:
+        fn = getattr(client, "generate_messages", None)
+        if not callable(fn):
+            return False
+        if isinstance(client, BaseModelClient):
+            return type(client).generate_messages is not BaseModelClient.generate_messages
+        return True
 
     def _record_model_usage(self, role: str, client: Any) -> None:
         usage = getattr(client, "last_usage", None)
@@ -333,6 +354,8 @@ class Orchestrator:
                     self._emit("tool_call", state, {"tool": t_name, "arguments": t_args, "parallel": True})
                     state.tool_history.append({"tool": t_name, "args": t_args, "result": res})
                     self._emit("tool_result", state, {"tool": t_name, "status": res.get("status")})
+                    if hasattr(self.context_manager, "history"):
+                        self.context_manager.history.append_turn("tool", res, tool_name=t_name)
                     if res.get("status") == "success":
                         self.context_manager.add_tool_result({"tool": t_name, "args": t_args, "result": res})
                     else:
@@ -387,6 +410,8 @@ class Orchestrator:
 
                 state.tool_history.append({"tool": tool_name, "args": kwargs, "result": result})
                 self._emit("tool_result", state, {"tool": tool_name, "status": result.get("status")})
+                if hasattr(self.context_manager, "history"):
+                    self.context_manager.history.append_turn("tool", result, tool_name=tool_name)
                 struct = getattr(self.planner, "structured_plan", None)
                 curr_step_id = struct.current_step.id if struct and struct.current_step else "none"
                 state.plan_step_history.append({
@@ -493,6 +518,12 @@ class Orchestrator:
                     elif res is not None:
                         self._record_error(state, "Repository tree discovery returned an invalid result.")
                 self._capture_baseline(state)
+                if hasattr(self.context_manager, "history"):
+                    repo_ctx = f"Task: {state.task}\nRepository tree:\n{self.context_manager.repository_tree}"
+                    self.context_manager.history.set_static_prefix(
+                        self._build_execution_system_prompt(),
+                        repo_ctx,
+                    )
                 state.phase = "PLAN"
 
             elif current_phase == "PLAN":
@@ -529,9 +560,7 @@ class Orchestrator:
 
                 read_files = list(self.context_manager.file_contents.keys())
                 read_files_hint = f"Files already present in context: {read_files}. Do NOT re-read these files. Proceed directly to modify using 'file_edit' (or 'file_write' for new files).\n" if read_files else ""
-                sys_prompt = "You are an autonomous coding agent. Use available tools to complete the task. To modify existing files, prefer surgical 'file_edit' (search-and-replace); use 'file_write' only to create new files or replace entire files. If files needed to resolve the task are already present in context, do not re-read them; proceed directly to modify the files. Once the fix is applied, run tests or verify, then call finish."
-                if self.repo_instructions:
-                    sys_prompt = f"{sys_prompt}\n\n{self.repo_instructions}"
+                sys_prompt = self._build_execution_system_prompt()
                 prompt = (
                     f"Task: {state.task}\n"
                     f"Context: {json.dumps(state.context)}\n"
@@ -545,11 +574,30 @@ class Orchestrator:
 
                 self._count_model_call(state, "execution")
                 coder_client = self.model_router.for_role("coder") if self.model_router is not None else self.model_client
-                action = coder_client.generate(
-                    prompt,
-                    system_prompt=sys_prompt,
-                    tools=self.tool_registry.get_all_schemas()
-                )
+                if self._supports_native_messages(coder_client) and hasattr(self.context_manager, "history"):
+                    turn_prompt = (
+                        f"Current Plan Step: {curr_step_str}\n"
+                        f"Completed Steps: {completed_str}\n"
+                        f"Pending Steps: {pending_str}\n"
+                        f"{read_files_hint}"
+                        f"Choose next tool_call(s) or finish."
+                    )
+                    self.context_manager.history.append_turn("user", turn_prompt)
+                    messages = self.context_manager.history.build_messages(
+                        keep_recent_observations=4,
+                        mask_threshold_chars=400,
+                    )
+                    action = coder_client.generate_messages(
+                        messages,
+                        tools=self.tool_registry.get_all_schemas(),
+                        parallel_tool_calls=True,
+                    )
+                else:
+                    action = coder_client.generate(
+                        prompt,
+                        system_prompt=sys_prompt,
+                        tools=self.tool_registry.get_all_schemas()
+                    )
                 self._record_model_usage("coder", coder_client)
                 self._handle_action(action, state)
                 state.iteration += 1

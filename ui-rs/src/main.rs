@@ -50,9 +50,21 @@ impl Default for AppState {
     }
 }
 
+fn resolve_python() -> String {
+    if let Ok(py) = std::env::var("CODY_PYTHON") {
+        if !py.trim().is_empty() {
+            return py;
+        }
+    }
+    if std::path::Path::new("./venv/bin/python").exists() {
+        return "./venv/bin/python".to_string();
+    }
+    "python3".to_string()
+}
+
 fn spawn_cody(args: Vec<String>, tx: mpsc::Sender<String>) {
     thread::spawn(move || {
-        let mut cmd = Command::new("python3");
+        let mut cmd = Command::new(resolve_python());
         cmd.arg("-m")
             .arg("src.harness.main")
             .arg("--events-stdout")
