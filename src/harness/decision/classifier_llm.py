@@ -23,12 +23,25 @@ KNOWN_CATEGORIES = frozenset({
 def classify_failure_hybrid(
     evidence: Dict[str, Any],
     router: Optional[ModelRouter] = None,
+    system1: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Run deterministic failure classification, consulting fast_router only on ambiguous cases."""
+    """Run deterministic failure classification, consulting System 1 (Laya-style) before System 2."""
     classified = classify_failure(evidence)
     if classified.get("category") not in {"unknown", "shell_error"}:
         return classified
 
+    # Tier 2: Fast non-autoregressive System 1 decision engine (abstains if unsure)
+    if system1 is not None:
+        state_text = f"{classified.get('command', '')}\n{str(classified.get('message', ''))[:600]}"
+        candidates = sorted(KNOWN_CATEGORIES - {"unknown", "shell_error"})
+        decision = system1.choose(state_text, "Which failure category matches this error?", candidates)
+        if not decision.abstained and decision.choice in KNOWN_CATEGORIES:
+            classified["category"] = decision.choice
+            classified["classified_by"] = f"system1:{decision.backend}"
+            classified["confidence"] = decision.confidence
+            return classified
+
+    # Tier 3: Escalate to System 2 (generative fast_router LLM) only when System 1 abstains or is absent
     fast_client = (
         router.role_clients.get("fast_router")
         if router is not None
