@@ -1,4 +1,4 @@
-.PHONY: setup run test clean
+.PHONY: setup run test benchmark clean
 
 setup:
 	python3 -m venv venv
@@ -9,6 +9,9 @@ run:
 
 test:
 	PYTHONPATH=. ./venv/bin/pytest tests/ -v $(TEST_ARGS)
+
+benchmark:
+	PYTHONPATH=. ./venv/bin/python -m benchmarks.runner --mock --tasks bug_calc_add --output-dir /tmp/cody-v2-bench
 
 clean:
 	rm -rf venv/
