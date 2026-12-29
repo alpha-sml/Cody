@@ -4,8 +4,6 @@ from ..model.base import BaseModelClient
 from ..model.boundary import validate_action
 from ..state import State
 from .classifier import classify_failure
-from ..decision.classifier_llm import classify_failure_hybrid
-from ..decision.log_compactor import LogCompactor
 
 # Targeted recovery guidance per failure category
 _RECOVERY_GUIDANCE = {
@@ -41,6 +39,8 @@ class RecoveryManager:
         return (category, action_summary) in self._failed_actions
 
     def recover(self, state: State, failure_details: Dict[str, Any], tools: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        from ..decision.classifier_llm import classify_failure_hybrid
+        from ..decision.log_compactor import LogCompactor
         classified = classify_failure_hybrid(failure_details, router=self.model_router)
         compactor = LogCompactor(router=self.model_router)
         if classified.get("stdout"):

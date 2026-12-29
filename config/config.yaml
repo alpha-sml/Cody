@@ -15,9 +15,9 @@ agent:
 # roles:
 #   fast_router:
 #     provider: "ollama"
-#     name: "qwen2.5-coder:3b"
+#     name: "qwen2.5-coder:1.5b"
 #     base_url: "http://localhost:11434/v1"
 #   summarizer:
 #     provider: "ollama"
-#     name: "qwen2.5-coder:3b"
+#     name: "qwen2.5-coder:1.5b"
 #     base_url: "http://localhost:11434/v1"

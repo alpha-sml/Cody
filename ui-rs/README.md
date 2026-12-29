@@ -11,7 +11,7 @@ Ultra-lightweight terminal UI built with `ratatui` and `crossterm` that spawns C
 Requires Rust (`https://rustup.rs`):
 
 ```bash
-cargo run --manifest-path ui-rs/Cargo.toml -- --repo /path/to/repo --task "Fix bug in app.py" --local-model qwen2.5-coder:3b
+cargo run --manifest-path ui-rs/Cargo.toml -- --repo /path/to/repo --task "Fix bug in app.py" --local-model qwen2.5-coder:1.5b
 ```
 
 ## Controls

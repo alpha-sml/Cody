@@ -51,7 +51,7 @@ DEFAULT_PROVIDER_MODELS = {
     "qwen": "qwen-plus",
     "openai": "gpt-4o-mini",
     "openrouter": "openai/gpt-4o-mini",
-    "ollama": "qwen2.5-coder:7b",
+    "ollama": "qwen2.5-coder:1.5b",
     "anthropic": "claude-sonnet-4-20250514",
     "gemini": "gemini-2.5-flash",
 }
