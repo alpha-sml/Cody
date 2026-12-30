@@ -1,452 +1,179 @@
 # Cody v2
 
-**An autonomous AI coding harness that plans, edits, tests, verifies, and recovers inside a repository.**
+**A modular, BYOK autonomous coding agent harness with Laya-style System 1 decision routing, Devin-style multi-agent coordination, specialized domain modes, A/B benchmarking, and lightweight local/Rust UIs.**
 
 <div align="center">
 
-[![Python Version](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-3776AB?style=flat-square&logo=python&logoColor=white)](requirements.txt)
-[![Tests](https://img.shields.io/badge/tests-240%2B%20passing-success?style=flat-square&logo=pytest&logoColor=white)](tests/)
-[![CI Status](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?style=flat-square&logo=githubactions&logoColor=white)](.github/workflows/ci.yml)
-[![Evaluation Providers](https://img.shields.io/badge/eval%20providers-DeepSeek%20%7C%20Qwen-6366F1?style=flat-square)](config/config.yaml)
+[![Python Version](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](requirements.txt)
+[![Tests](https://img.shields.io/badge/tests-301%20passing-success?style=flat-square&logo=pytest&logoColor=white)](tests/)
+[![Providers](https://img.shields.io/badge/BYOK-OpenAI%20%7C%20Anthropic%20%7C%20Gemini%20%7C%20DeepSeek%20%7C%20Qwen%20%7C%20Ollama-6366F1?style=flat-square)](src/harness/model/client.py)
+[![Decision Layer](https://img.shields.io/badge/decision-System%201%20(Laya)%20%2B%20Multi--Agent-0EA5E9?style=flat-square)](src/harness/decision/system1.py)
 [![Credential Isolation](https://img.shields.io/badge/credentials-subprocess%20isolated-8B5CF6?style=flat-square)](src/harness/tools/env.py)
 
-[Overview](#1-what-is-cody) • [Architecture](#3-architecture) • [Model Providers & Precedence](#5-model-providers--configuration-precedence) • [Verification & Acceptance](#8-behavioral-acceptance-verification--completion-gate) • [Quick Start](#7-quick-start) • [Evaluation Report](#9-evaluation-report-format) • [Limitations](#11-system-limitations)
+[Overview](#overview) • [Architecture](#architecture) • [Specialized Modes](#specialized-modes) • [Quick Start](#quick-start) • [CLI Reference](#cli-reference) • [Benchmarks](#benchmarking--ab-comparison) • [UI Options](#ui-options)
 
 </div>
 
----
-
-## 1. What is Cody?
-
-Cody is an autonomous AI coding harness engineered for automated programming evaluations and software engineering tasks. Given a problem statement or bug report, Cody inspects the target repository, formulates structured step-by-step implementation plans, executes surgical modifications across files, and validates changes against real test suites—operating end-to-end without manual intervention.
-
-The harness is built around an explicit state machine coordinating model-driven planning, context prioritization, and tool dispatch. Cody inspects project structure, navigates symbols and references, and applies unified diffs or safe writes bounded to the workspace.
-
-Reliability is driven by multi-evidence verification and targeted recovery. Cody does not blindly trust completion claims: it establishes pre-run git baselines, runs auto-discovered project tests, hashes modified files, and validates acceptance criteria. If execution or testing fails, an automated classifier categorizes the root cause, prevents repetitive loops, and guides targeted recovery cycles up to deterministic limits.
-
-Cody enforces strict credential boundary isolation. Subprocesses executing in the target workspace receive a sanitized environment that strips evaluator credentials, ensuring API keys cannot leak to target repository code or subprocess logs.
+> **Successor to Legacy Cody:** This repository builds upon the archived legacy harness (`Cody-Legacy-Version`) with universal BYOK providers, local small-model routing, prompt-cache-friendly multi-turn history, surgical edits, multi-agent coordination, specialized modes, benchmarking, and UIs.
 
 ---
 
-## 2. Why Cody?
+## Overview
+
+Cody v2 combines a hardened single core harness with pluggable specialization profiles, hybrid System 1 / System 2 decision routing, and strict security boundaries:
 
 | Capability | Description |
 |:---|:---|
-| **Structured Planning** | Decomposes tasks into ordered plan steps with explicit files and verification goals prior to editing. |
-| **Repository Awareness** | Discovers project build systems, maps symbols and references, and visualizes tree hierarchies before mutating files. |
-| **Safe File Operations** | Guarantees bounded workspace containment, preventing symlink traversal, directory escapes, and corrupt patch states. |
-| **Multi-Evidence Verification** | Combines git delta hashing, test runner execution, and acceptance criteria checking to confirm genuine task resolution. |
-| **Targeted Recovery Loop** | Classifies failures (syntax, test, timeout, path error), detects repeated action loops, and applies corrective prompting. |
-| **Credential Isolation** | Sanitizes subprocess environments so target-repository scripts and build commands cannot read evaluator API tokens. |
-| **Supported Evaluation Providers** | Native support for **DeepSeek** and **Qwen** model families with seamless runtime selection. |
-| **Deterministic Safeguards** | Configurable execution limits (`max_iterations: 15`, `max_recovery_attempts: 3`, command timeouts) prevent runaway loops. |
+| **Universal BYOK + Local OSS** | DeepSeek, Qwen, OpenAI, OpenRouter, generic OpenAI-compatible APIs, native **Anthropic** (ephemeral prompt caching), native **Gemini**, and key-less local **Ollama / llama.cpp / MLX / vLLM**. |
+| **Role-Based `ModelRouter`** | Routes `planner`, `coder`, `recovery`, `fast_router`, `summarizer`, and `reviewer` independently, falling back cleanly to the primary model when a role is unset. |
+| **Laya-Style System 1 Engine** | Fast non-autoregressive `choose()`, `score()`, and `verify_bool()` decisions with calibrated confidence and abstention (`abstained=True` → escalates to System 2). Supports the `laya` SDK / `LAYA_ENDPOINT` or zero-dependency `CalibratedLocalBackend` (<50 MB RAM). |
+| **Devin-Style Multi-Agent Loop** | `DecisionCoordinator` runs isolated read-only `ExplorerAgent` → `CoderAgent` (`Orchestrator`) → read-only `ReviewerAgent` with bounded review/fix rounds. |
+| **Specialized Domain Modes** | Declarative `ModeSpec` profiles (`builder`, `planner`, `tester`, `security`, `quant`, plus `auto` routed by System 1) with scoped tool registries and approval defaults. |
+| **Token & Cache Efficiency** | Live multi-turn `ConversationHistory` with immutable static prefix (`system` + `AGENTS.md`/`CODY.md` + multi-language Repo Map), deterministic observation masking, surgical `file_edit` + post-edit AST diagnostics, and parallel read-only tool calls. |
+| **Safety & Reversibility** | Subprocess credential isolation, symlink-safe workspace containment, HITL `ApprovalGate` (`auto`, `deny_shell`, `prompt`), non-destructive git `CheckpointManager` (cleans only Cody-created untracked files on rollback), and multi-evidence adversarial verification. |
+| **Observability & Persistence** | Typed `EventBus`, `JsonlTrajectorySink` (`--trace-dir`), `StdoutJsonlSink` (`--events-stdout`), per-role token/cached-token/cost/latency telemetry, and SQLite run history for the Web UI. |
 
 ---
 
-## 3. Architecture
-
-Cody decouples planning, model interaction, tool execution, and verification into modular components under strict security boundaries:
+## Architecture
 
 ```mermaid
 flowchart TD
-    User["Evaluator / Task Input\n(stdin / CODY_TASK / --task)"] --> CLI["Cody CLI\n(src/harness/main.py)"]
-    CLI --> TaskSpec["TaskSpec Normalizer\n(Structured Specification)"]
-    TaskSpec --> Orchestrator["Orchestrator Engine\n(State Machine & Budget Controller)"]
-    
-    subgraph Planning & Model Layer
-        Orchestrator --> Planner["Structured Planner\n(PlanStep Decomposition)"]
-        Planner --> Client["Model Client Router\n(src/harness/model/client.py)"]
-        Orchestrator --> Client
-        Client --> Models{"Approved Provider"}
-        Models -->|"provider: deepseek"| DeepSeek["DeepSeek Client\n(api.deepseek.com)"]
-        Models -->|"provider: qwen"| Qwen["Qwen Client\n(dashscope.aliyuncs.com)"]
-        Models -.->|"MOCK_MODEL=true"| Mock["MockClient\n(Offline Test Simulation)"]
-    end
-    
-    subgraph Execution & Subprocess Boundary
-        Client --> Action["Structured Action\n(tool_call / finish)"]
-        Action --> ToolReg["Tool Registry\n(13 Sandboxed Tools)"]
-        ToolReg --> SanEnv["sanitized_env()\nCredential Isolation Guard"]
-        SanEnv --> Tools["Subprocess Tool Execution\n• File Read / Write / Patch\n• Search & Repo Tree\n• Find Symbol & References\n• Inspect Project\n• Git Status / Diff / Log\n• Shell Execution"]
-    end
-    
-    subgraph Verification & Recovery Engine
-        Tools --> Verifier["Multi-Evidence Verifier\n(src/harness/verification/)"]
-        Verifier --> Runner["TestRunner\n(Multi-Language Discovery)"]
-        Verifier --> GitDelta["Git Baseline Delta & Hashing"]
-        Verifier --> Eval{"Verification Gate"}
-        Eval -->|"Passed"| Success["VERIFIED_SUCCESS\n(Emit JSON Evaluation Report)"]
-        Eval -->|"Failed"| Recovery["Recovery Manager\n(Classifier & Loop Prevention)"]
-        Recovery -->|"Retries <= limit"| Orchestrator
-        Recovery -->|"Exceeded"| Fail["TERMINATED_FAILURE\n(Emit JSON Evaluation Report)"]
-    end
+    Entry["CLI / Local Web UI / Rust TUI / Benchmark Runner"] --> Modes["Mode Registry (builder, planner, tester, security, quant, auto)"]
+    Modes --> Sys1["Laya-Style System 1 Engine (choose / score / verify_bool / abstain)"]
+    Modes --> Coord["DecisionCoordinator (Explorer -> Coder -> Reviewer)"]
+    Coord --> Orch["Orchestrator (Multi-Turn History + Observation Masking)"]
+    Sys1 --> Router["ModelRouter (Role-Based Dispatch)"]
+    Orch --> Router
+    Router --> Cloud["Cloud BYOK (Anthropic / OpenAI / Gemini / DeepSeek / Qwen / OpenRouter)"]
+    Router --> Local["Local OSS Model (Ollama qwen2.5-coder:1.5b)"]
+    Orch --> Tools["Scoped ToolRegistry (file_edit, parallel reads, diagnostics, shell, git, tests)"]
+    Orch --> Verify["Multi-Evidence Verifier & Adversarial Completion Gate"]
+    Orch --> Bus["EventBus (JSONL Traces / Stdout JSONL / SSE / SQLite)"]
 ```
 
 ---
 
-## 4. Execution Flow
+## Specialized Modes
 
-Cody executes through a disciplined lifecycle governed by bounded iterations and failure recovery limits:
+Every mode shares the same core verification, isolation, and checkpointing infrastructure while scoping tools, prompts, and approval policies:
 
-```mermaid
-flowchart TD
-    Start(["Start Evaluation Run"]) --> Ingest["1. Ingest Task\nRead task via stdin, CODY_TASK, or --task"]
-    Ingest --> Baseline["2. Capture Baseline\nRecord git status & file signatures"]
-    Baseline --> Plan["3. Formulate Structured Plan\nDecompose task into ordered execution steps"]
-    
-    Plan --> Exec["4. Execute Action via Tool Registry\nRun sandboxed tool with sanitized environment"]
-    Exec --> Observe["5. Observe Output & Update Context\nBudget tokens prioritizing errors, diffs, and files"]
-    
-    Observe --> CheckFinish{"Action is finish\nor steps complete?"}
-    CheckFinish -->|"No"| IterCheck{"Iterations < max_iterations\n(Configured limit: 15)?"}
-    IterCheck -->|"Yes"| Exec
-    IterCheck -->|"No"| Verify
-    
-    CheckFinish -->|"Yes"| Verify["6. Multi-Evidence Verification\n• Run discovered test command\n• Hash modified files vs baseline\n• Check acceptance criteria"]
-    
-    Verify --> Gate{"Verification Passed?"}
-    Gate -->|"Yes"| Done(["VERIFIED_SUCCESS\nEmit JSON Report (Exit 0)"])
-    
-    Gate -->|"No"| Classify["7. Classify Failure\nCategorize into SYNTAX / TEST / TIMEOUT / PATH"]
-    Classify --> LoopGuard{"Loop Detected or\nRecovery >= max_attempts\n(Configured limit: 3)?"}
-    LoopGuard -->|"Exceeded"| Abort(["TERMINATED_FAILURE\nEmit JSON Report (Exit 1)"])
-    LoopGuard -->|"Can Recover"| Replan["8. Inject Corrective Feedback\nFeed exact test errors, avoid repeating failing action"]
-    Replan --> Exec
-```
-
----
-
-## 5. Model Providers & Configuration Precedence
-
-Cody natively supports **DeepSeek** and **Qwen** model families for live evaluation. Unsupported providers (such as OpenAI, Anthropic, Gemini, or Llama) are rejected immediately at startup.
-
-> **Important Evaluation Note:**
-> Live evaluation requires an external model API. The evaluator supplies credentials at runtime through the environment (`AI_API_KEY`). The repository contains zero hard-coded credentials, and credentials are never stored on disk, logged, or exposed to subprocesses.
->
-> **Mock Mode (`MOCK_MODEL=true` or `provider: mock`) is strictly for offline development and reproducible CI testing—it is not the final evaluation mode.**
-
-All evaluation paths use **text-only** OpenAI-compatible chat completion interfaces (`/chat/completions`). No multimodal or vision dependencies exist.
-
-### Provider Matrix
-
-| Provider | Default Model | Default Endpoint | Endpoint Override | Evaluation Status |
+| Mode | Execution Style | Tool Scope | Default Approval | Purpose |
 |:---|:---|:---|:---|:---|
-| **DeepSeek** | `deepseek-flash` | `https://api.deepseek.com` | `DEEPSEEK_BASE_URL` | **Supported Evaluation Provider** (Default) |
-| **Qwen** | `qwen-plus` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `QWEN_BASE_URL` | **Supported Evaluation Provider** |
-| **Mock** | In-Memory Mock | Local Execution | — | **Offline Test Provider** (Not for evaluation) |
-
-### Configuration Precedence Order
-
-Provider and model settings follow strict deterministic precedence:
-1. **CLI Arguments**: `--provider <name>`, `--model <name>` (Highest precedence)
-2. **Environment Variables**: `CODY_PROVIDER`, `CODY_MODEL` (and locked model `CODY_LOCKED_MODEL`)
-3. **Locked Model / Provider Inference**: When `CODY_PROVIDER` is absent, the provider is inferred from the model name prefix (`deepseek-*` → deepseek, `qwen-*` → qwen).
-4. **Configuration File**: `config/config.yaml` (`model.provider`, `model.name`) (Base default)
-
-When a provider is overridden without explicitly specifying a model, that provider's default model is used (`deepseek-flash` for DeepSeek, `qwen-plus` for Qwen). Incompatible model/provider combinations are rejected immediately without silent substitution.
-
-### Evaluator Model Overrides & Locked Model Enforcement
-
-- **Arbitrary Evaluator Model Override**: If the evaluation committee supplies a specific model (e.g. `CODY_MODEL="deepseek-chat"` or `CODY_MODEL="qwen-turbo"` or `--model <name>`), Cody accepts any legitimate member of the provider's model family without requiring source code modifications.
-- **`CODY_LOCKED_MODEL` Enforcement**: When set, Cody locks execution to the prescribed model:
-  - Rejects conflicting model overrides from CLI arguments or `CODY_MODEL`.
-  - Automatically infers the correct provider (`deepseek` or `qwen`) if `CODY_PROVIDER` is not explicitly set.
-  - Never silently substitutes an incompatible model.
-
-### Credential Resolution Precedence
-
-1. **`AI_API_KEY`**: Primary evaluator standard credential (highest precedence). Read at runtime in Python memory; never written to disk or logged.
-2. **`<PROVIDER>_API_KEY`**: Fallback provider-specific local development key (`DEEPSEEK_API_KEY` or `QWEN_API_KEY`).
-3. **Endpoint Overrides**: `DEEPSEEK_BASE_URL` and `QWEN_BASE_URL` allow routing API calls through evaluator proxies or alternate gateways.
-
-### Runtime Provider & Model Selection Examples
-
-**Via Environment Variables (Standard Evaluator Mechanism):**
-```bash
-# Evaluate with DeepSeek (canonical default: deepseek-flash):
-export AI_API_KEY="<EVALUATOR_KEY>"
-make run
-
-# Evaluate with Qwen (default: qwen-plus):
-export AI_API_KEY="<EVALUATOR_KEY>"
-export CODY_PROVIDER="qwen"
-make run
-
-# Evaluate with a specific Qwen model (infers CODY_PROVIDER=qwen automatically):
-export AI_API_KEY="<EVALUATOR_KEY>"
-export CODY_MODEL="qwen-plus"
-make run
-
-# Lock evaluation model (rejects conflicting overrides):
-export AI_API_KEY="<EVALUATOR_KEY>"
-export CODY_LOCKED_MODEL="deepseek-flash"
-make run
-
-# Override base URL (e.g. evaluator proxy gateway):
-export QWEN_BASE_URL="https://proxy.example.com/qwen/v1"
-make run
-```
-
-**Via CLI Arguments:**
-```bash
-make run ARGS="--provider qwen --model qwen-plus"
-```
-
-Attempting to select an unsupported provider (e.g. `CODY_PROVIDER=openai`) fails immediately with a descriptive error:
-```
-Error: Unknown provider: 'openai'. Supported evaluation providers are: deepseek, qwen.
-```
+| `builder` | `multi_agent` | Full | `auto` | End-to-end feature implementation and bug fixes (`Explorer → Coder → Reviewer`). |
+| `planner` | `single` | Read-only | `deny_shell` | Architecture analysis and step-by-step implementation planning (cannot edit files). |
+| `tester` | `multi_agent` | Full | `auto` | Reproduction tests, edge cases, and regression verification. |
+| `security` | `single` | Read-only | `deny_shell` | OWASP, auth, injection, secret leak, and path-traversal audits (cannot edit files). |
+| `quant` | `multi_agent` | Full | `auto` | Quantitative finance checks: lookahead bias, numerical stability, and seeded backtests. |
+| `auto` | Dynamic | Mode-matched | Mode-matched | Uses Laya-style System 1 `choose()` to pick the best specialization automatically. |
 
 ---
 
-## 6. Credential Handling & Security Isolation
-
-Cody is designed with strict credential isolation boundaries to protect evaluator secrets:
+## Quick Start
 
 ```bash
-# Standard evaluator credential interface:
-export AI_API_KEY="<EVALUATOR_API_KEY>"
-```
-
-- **Single Primary Key**: The evaluator provides credentials through `AI_API_KEY`. Cody reads this directly in Python runtime memory for model API calls.
-- **Zero Disk & Log Exposure**: Credentials are never written to repository files, configuration files, commit history, or stdout/stderr logs.
-- **Subprocess Environment Sanitization**: Every subprocess executed by Cody (`shell`, `file_search`, `repo_tree`, `apply_patch`, `git`, `test_runner`, `verifier`) passes through `sanitized_env()`.
-- **Comprehensive Credential Stripping**: Evaluator keys (`AI_API_KEY`, `DEEPSEEK_API_KEY`, `QWEN_API_KEY`), third-party tokens (`GITHUB_TOKEN`, `OPENAI_API_KEY`, bearer tokens, cloud secrets, passwords, private keys), and IDE metadata prefixes (`ANTIGRAVITY_*`) are stripped before any child process is spawned. Target repository code cannot read evaluator secrets.
-- **Repository Cleanliness**: `.env` is gitignored and tracked repository files contain zero hard-coded secrets.
-
----
-
-## 7. Quick Start
-
-### Standard Evaluator Workflow
-
-Zero source code configuration is required. Set API key in environment, install dependencies, and run:
-
-```bash
-export AI_API_KEY="your-api-key"
+# 1. Install dependencies into ./venv
 make setup
-make run
-```
 
-#### Run with task via **stdin** (Standard Evaluator Mechanism):
-```bash
-echo "Fix the authentication flow in login.py" | make run
-```
-
-#### Run with task via **`CODY_TASK`** environment variable:
-```bash
-export CODY_TASK="Fix the authentication flow in login.py"
-make run
-```
-
-#### Run with task via **CLI arguments**:
-```bash
-make run ARGS="--task 'Fix the authentication flow in login.py'"
-```
-
-#### Provider-Specific Execution:
-```bash
-# Evaluate with DeepSeek:
-AI_API_KEY="$AI_API_KEY" CODY_PROVIDER=deepseek make run
-
-# Evaluate with Qwen:
-AI_API_KEY="$AI_API_KEY" CODY_PROVIDER=qwen make run
-```
-
-#### Run against an external repository:
-```bash
-make run ARGS="--task 'Resolve database leak' --repo /path/to/target/repo"
-```
-
-### Real API Smoke Test (Optional Live Verification)
-
-To verify live provider connectivity without committing keys:
-
-```bash
-# 1. Smoke test DeepSeek live API:
-AI_API_KEY="$AI_API_KEY" CODY_PROVIDER=deepseek make run ARGS="--task 'Verify system status'"
-
-# 2. Smoke test Qwen live API:
-AI_API_KEY="$AI_API_KEY" CODY_PROVIDER=qwen make run ARGS="--task 'Verify system status'"
-
-# 3. Automated smoke test (opt-in; skips cleanly when credentials absent):
-REAL_API_TEST=1 AI_API_KEY="$AI_API_KEY" make test TEST_ARGS="-k real_provider"
-```
-
-### Offline Mock Workflow (Testing & CI)
-
-Run the full autonomous lifecycle offline without external network calls or token consumption:
-
-```bash
-echo "Fix the authentication flow" | AI_API_KEY="test-key" MOCK_MODEL=true make run
-```
-
-### Standard Makefile Interface
-
-The repository provides standard high-level targets:
-
-```bash
-make setup  # Creates Python venv and installs dependencies
-make run    # Launches Cody AI harness (supports ARGS="..." or stdin)
-make test   # Executes the offline test suite (supports TEST_ARGS="...")
-make clean  # Cleans venv, cache files, and build artifacts
-```
-
-
----
-
-## 8. Behavioral Acceptance Verification & Completion Gate
-
-Cody rejects completion claims that lack concrete behavioral evidence. A task is **never** considered complete merely because a file was touched, existing tests happen to pass, or the model emitted `finish`.
-
-### Behavioral Acceptance Verification Layer (`AcceptanceVerifier`)
-
-The verification layer deterministically evaluates objective task criteria and returns one of three strict statuses:
-- **`PASS`**: Concrete evidence validates the criterion (file exists and is non-empty, symbol exists via AST/regex, command executed with exit code 0, JSON parsed and validated, expected stdout substring confirmed).
-- **`FAIL`**: Concrete evidence contradicts the criterion (file missing, symbol not defined, command exited non-zero, expected stdout missing).
-- **`UNRESOLVED`**: The criterion is subjective, unverifiable offline, or lacks objective mechanical indicators. **Unresolved criteria are never assumed to pass.**
-
-### Hardened Completion Gate
-
-The final gate (`Orchestrator._completion_gate`) enforces 5 independent criteria:
-1. **Tests Pass**: The repository test suite executes and exits 0 with zero failures.
-2. **Repository Changed**: If the task requires mutations, Cody-attributed changes (`cody_files`) must be non-empty. Tasks claiming finish without meaningful changes fail with `NO_MEANINGFUL_CHANGE`.
-3. **Expected Files Mutated**: Explicitly required files from the task specification must be changed. Missing required files fail with `REQUIRED_FILES_NOT_MODIFIED`.
-4. **Unexpected Changes Detected**: Mutating files outside the expected scope fails with `UNEXPECTED_CHANGES`.
-5. **Acceptance Criteria Verification**: Any `FAIL` criterion fails verification. Any `UNRESOLVED` criterion triggers `ACCEPTANCE_CRITERIA_UNRESOLVED`. Only fully satisfied criteria achieve `VERIFIED_SUCCESS`.
-
-### Robust Workspace Baseline Tracking
-
-Evaluators may launch Cody in dirty workspaces. Cody records an initial baseline snapshot (`git status --porcelain`, file hashes) and distinguishes:
-- **Pre-existing changes**: Existed before Cody started; NOT attributed to Cody.
-- **Cody-introduced changes**: Newly created files, modified tracked files with altered signatures, and deletions performed by Cody.
-- **Transient Cache Filtering**: Build and test artifacts (`__pycache__`, `.pytest_cache`, `.coverage`, `.mypy_cache`, `.ruff_cache`, `.tox`, `*.pyc`, `*.pyo`, `.DS_Store`) are excluded to avoid false unexpected-change reports.
-
-### Tool Registry (13 Sandboxed Tools)
-
-| Category | Tool | Description |
-|:---|:---|:---|
-| **Inspection** | `inspect_project` | Detects project languages, build systems, configs, and test runners |
-| **Code Nav** | `find_symbol` | Locates definitions of classes, functions, and methods across workspace |
-| **Code Nav** | `find_references` | Finds all usage occurrences and references of a symbol across files |
-| **File I/O** | `file_read` | Bounded file reading with optional line range slicing |
-| **File I/O** | `file_write` | Atomic safe file creation or overwrite within repository bounds |
-| **File I/O** | `apply_patch` | Applies unified diffs using standard patch utilities with rollback safety |
-| **Search** | `file_search` | High-performance text pattern search ignoring binaries and build artifacts |
-| **Search** | `repo_tree` | Depth-bounded directory tree visualization |
-| **Git** | `git_status` | Working tree status inspection |
-| **Git** | `git_diff` | Tracked and untracked file diff generation |
-| **Git** | `git_log` | Commit history inspection with output bounds |
-| **Execution** | `shell` | Sandboxed command execution with sanitized credentials and timeouts |
-| **Verification** | `run_test` | On-demand test execution using auto-discovered or configured test runner |
-
-### Automatic Test Discovery Matrix
-
-When no test command is specified, Cody automatically identifies test runners in order of precedence:
-1. **Makefile**: `test` target &rarr; `make test`
-2. **Node.js**: `package.json` (`scripts.test`) &rarr; `npm test`
-3. **Python**: `pyproject.toml`, `pytest.ini`, `setup.cfg`, `tox.ini`, `tests/` directory &rarr; `pytest`
-4. **Rust**: `Cargo.toml` &rarr; `cargo test`
-5. **Go**: `go.mod` &rarr; `go test ./...`
-6. **Java**: `pom.xml` &rarr; `mvn test` / `build.gradle` &rarr; `gradle test`
-7. **Fallback**: `make test`
-
----
-
-## 9. Evaluation Report Format
-
-Upon task completion or termination, Cody prints a structured JSON evaluation summary with complete audit evidence:
-
-```json
-{
-  "task": "Fix the authentication flow in login.py",
-  "final_status": "success",
-  "completion_status": "VERIFIED_SUCCESS",
-  "changed_files": ["login.py"],
-  "evidence": {
-    "repository_changed": "YES",
-    "cody_files": ["login.py"],
-    "expected_files_changed": "PASS",
-    "unexpected_changes": "NONE",
-    "tests": "PASS",
-    "acceptance_criteria": "PASS",
-    "completion": "VERIFIED_SUCCESS"
-  },
-  "acceptance_criteria": {
-    "all_passed": true,
-    "has_failures": false,
-    "has_unresolved": false,
-    "criteria_results": [
-      {
-        "criterion": "login.py exists",
-        "status": "PASS",
-        "evidence": "File exists: login.py (size: 420 bytes)"
-      }
-    ]
-  },
-  "model_provider": "deepseek",
-  "model_name": "deepseek-flash",
-  "model_call_count": 3,
-  "model_calls": {
-    "planner": 1,
-    "execution": 2,
-    "recovery": 0
-  },
-  "tool_calls": 2,
-  "verification_attempts": 1,
-  "recovery_attempts": 0,
-  "test_result": {
-    "exit_code": 0,
-    "status": "success",
-    "tests_passed": true
-  },
-  "errors": []
-}
-```
-
----
-
-## 10. Test Suite
-
-Execute the comprehensive automated test suite (245+ offline unit, integration, and adversarial tests):
-
-```bash
+# 2. Run the offline test suite (301 passing tests)
 make test
-```
 
+# 3. Run Cody v2 in offline mock mode
+echo "Verify system status" | AI_API_KEY=demo MOCK_MODEL=true make run
 
-```
-tests/
-├── test_acceptance_verification.py  # Multi-evidence completion & baseline tests
-├── test_adversarial_verification.py # 12 adversarial false-success rejection tests
-├── test_classifier.py               # Failure classification unit tests
-├── test_client.py                   # Model provider client & API key fallback tests
-├── test_context.py                  # Context manager basic tests
-├── test_context_priority.py         # Priority-budgeted context manager tests
-├── test_credential_isolation.py     # Subprocess env credential stripping tests
-├── test_discovery.py                # Multi-language test discovery matrix tests
-├── test_evaluator.py                # End-to-end evaluator workflow smoke tests
-├── test_explicit_states.py          # State machine transitions & recovery flow
-├── test_higher_value_tools.py       # Code nav, project inspection, test runner tests
-├── test_integration.py              # Full autonomous lifecycle integration tests
-├── test_integration2.py             # Classifier end-to-end integration tests
-├── test_main.py                     # CLI flags, stdin, and env var parsing tests
-├── test_boundary_tools.py          # Tool schemas, patch applying, and model errors
-├── test_orchestrator.py             # Orchestrator state transitions & gates
-├── test_recovery_targeted.py        # Failure classification & anti-loop tests
-├── test_state.py                    # State initialization tests
-├── test_structured_planning.py      # Plan parser, lifecycle, and progression tests
-├── test_tools.py                    # Sandboxed file, git, and shell tool tests
-└── test_verification.py             # Verifier git hashing & status code tests
+# 4. Run with a BYOK cloud API (DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter, Qwen)
+export AI_API_KEY="your-key"
+make run ARGS="--repo /path/to/repo --task 'Fix bug in app.py' --provider anthropic --mode builder"
+
+# 5. Optional lightweight local model (8 GB RAM-safe default: qwen2.5-coder:1.5b, ~1 GB RAM)
+brew install ollama && ollama pull qwen2.5-coder:1.5b
+make run ARGS="--repo /path/to/repo --task 'Fix bug in app.py' --provider deepseek --local-model qwen2.5-coder:1.5b --mode auto"
+
+# 6. Optional live Laya System 1 decision endpoint
+export LAYA_ENDPOINT="http://localhost:8000"
+make run ARGS="--repo /path/to/repo --task 'Audit auth.py' --mode auto --decision-engine laya"
 ```
 
 ---
 
-## 11. System Limitations
+## CLI Reference
 
-- **Text-Only Interfaces**: Cody exclusively uses text `/chat/completions` API endpoints. Multimodal image/audio inputs are not supported.
-- **Provider Boundary**: Only **DeepSeek** and **Qwen** provider families are supported for live evaluation; offline test suites use the mock provider.
-- **Deterministic Static Verification**: Symbol extraction uses Python AST parsing for Python files and regex fallback for other languages. Complex dynamic metaprogramming symbols may require explicit test suite coverage to establish verification.
-- **Token Bounds**: Context is bounded to prevent token window overflow (`max_tokens: 32000`). Large repositories rely on search, symbol lookups, and prioritized retrieval rather than whole-repo inlining.
-- **Iteration Limits**: Execution is deterministically bounded to `max_iterations: 15` and `max_recovery_attempts: 3` to prevent infinite loops.
-- **Process Boundary & Tool Isolation**: Cody enforces workspace directory containment against path traversal escapes, command execution timeouts, and environment sanitization. It operates as a standard process and does not implement OS-level kernel virtualization (e.g. Docker or seccomp isolation).
+| Flag | Default | Description |
+|:---|:---|:---|
+| `--repo` | `.` | Path to target repository. |
+| `--task` | `""` | Coding task description (also accepted via `stdin` or `CODY_TASK`). |
+| `--provider` | `deepseek` | Provider: `deepseek`, `qwen`, `openai`, `anthropic`, `gemini`, `openrouter`, `ollama`, `openai_compat`, `mock`. |
+| `--model` | provider default | Model ID override (defaults: `deepseek-flash`, `qwen-plus`, `gpt-4o-mini`, `claude-sonnet-4-20250514`, `gemini-2.5-flash`, `qwen2.5-coder:1.5b`). |
+| `--base-url` | provider default | Override API base URL for OpenAI-compatible, Anthropic, Gemini, or local servers. |
+| `--local-model` | `""` | Attach a local Ollama model to `fast_router` and `summarizer` roles. |
+| `--mode` | `single` | `single`, `multi_agent`, `auto`, `builder`, `planner`, `tester`, `security`, or `quant`. |
+| `--decision-engine` | `local` | System 1 engine backend: `local` (`CalibratedLocalBackend`) or `laya` (`LayaDecisionBackend`). |
+| `--trace-dir` | `""` | Directory to write `<run_id>.jsonl` trajectory files. |
+| `--events-stdout` | `false` | Stream flushed `HarnessEvent` JSONL lines to stdout (used by subprocess UIs like `ui-rs/`). |
+
+---
+
+## Benchmarking & A/B Comparison
+
+Cody v2 ships a curated 10-task benchmark suite (`bug_fix`, `feature`, `multi_file`, `refactor`, `recovery`), an A/B comparator, and a SWE-bench Lite adapter:
+
+```bash
+# Quick offline smoke benchmark
+make benchmark
+
+# Run two configs and compare Pass@1, localization, edit-apply rate, tokens, cost, and latency
+PYTHONPATH=. ./venv/bin/python -m benchmarks.runner --provider deepseek --mode single --run-name single --output-dir /tmp/bench/single
+PYTHONPATH=. ./venv/bin/python -m benchmarks.runner --provider deepseek --local-model qwen2.5-coder:1.5b --mode multi_agent --run-name hybrid --output-dir /tmp/bench/hybrid
+PYTHONPATH=. ./venv/bin/python -m benchmarks.compare /tmp/bench/single/report.json /tmp/bench/hybrid/report.json --markdown-out /tmp/bench/ab_report.md
+```
+
+- **SWE-bench Lite adapter**: [benchmarks/swebench_adapter.py](benchmarks/swebench_adapter.py) loads JSON/JSONL instances, generates isolated `--network none` Docker commands, and exports official `predictions.jsonl` output.
+
+---
+
+## UI Options
+
+### 1. Lightweight Local Web UI (Zero Extra Dependencies)
+Built on Python stdlib `ThreadingHTTPServer`, live `threading.Condition` SSE streaming, session-scoped BYOK keys, per-server `X-Cody-Token` auth + localhost `Origin` checks, interactive Approve/Deny buttons, one-click checkpoint rollback, and SQLite run history (`.cody/ui_runs.db`):
+
+```bash
+make ui
+# Open http://127.0.0.1:8765
+```
+
+Endpoints: `GET /api/health`, `GET /api/providers`, `GET /api/modes`, `GET /api/runs`, `POST /api/runs`, `GET /api/runs/<id>`, `GET /api/runs/<id>/events` (SSE), `POST /api/runs/<id>/approve`, `POST /api/runs/<id>/rollback`.
+
+### 2. Native Rust TUI (`ui-rs/`)
+A 3-pane `ratatui` + `crossterm` terminal client that spawns Cody v2 with `--events-stdout` (automatically resolving `CODY_PYTHON` → `./venv/bin/python` → `python3`):
+
+```bash
+cargo run --manifest-path ui-rs/Cargo.toml -- --repo /path/to/repo --task "Fix bug in app.py" --mode auto
+```
+
+*(Requires Rust installed via `https://rustup.rs`.)*
+
+---
+
+## Repository Structure
+
+```text
+src/
+├── harness/
+│   ├── agents/          # DecisionCoordinator, ExplorerAgent, ReviewerAgent, scoped registries
+│   ├── context/         # ContextManager, ConversationHistory (observation masking), Repo Map, AGENTS.md loader
+│   ├── decision/        # System1DecisionEngine (Laya-style), ContextTriager, LogCompactor, hybrid classifier
+│   ├── model/           # BaseModelClient, UsageMetrics, ModelRouter, BYOK providers (OpenAI-compat, Anthropic, Gemini, DeepSeek, Qwen)
+│   ├── modes/           # ModeSpec registry (builder, planner, tester, security, quant, auto)
+│   ├── recovery/        # Failure classification & anti-loop targeted recovery
+│   ├── tools/           # FileRead/Write/Edit/Patch, diagnostics, search, git, shell, symbol/ref nav, test runner
+│   ├── verification/    # Multi-evidence verifier, git baseline diffing, acceptance criteria
+│   ├── approvals.py     # HITL ApprovalGate (auto, deny_shell, prompt)
+│   ├── checkpoints.py   # Non-destructive git checkpoints + Cody-only untracked cleanup
+│   ├── events.py        # HarnessEvent, EventBus, JsonlTrajectorySink, StdoutJsonlSink
+│   ├── main.py          # CLI entrypoint
+│   └── orchestrator.py  # Core state machine with native multi-turn & parallel read-only tools
+└── server/              # Zero-dependency BYOK HTTP/SSE UI server + SQLite RunStore
+benchmarks/              # 10-task suite, runner, A/B comparator, SWE-bench Lite adapter
+ui-rs/                   # Native Rust ratatui TUI client
+tests/                   # 301 passing offline unit, integration, and adversarial tests
+```
